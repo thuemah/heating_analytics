@@ -21,6 +21,7 @@ from .helpers import (
     first_reported_instants,
     hour_slots,
     hour_start_utc,
+    mean_wind_bearing,
     recorded_balance_points,
 )
 from .learning import unit_regime_energy
@@ -338,6 +339,9 @@ class DailyProcessor:
         hourly_vectors = {
             "temp": [None] * 24,
             "wind": [None] * 24,
+            # Degrees, record only; None = no direction, never 0 (north).
+            # Kept here because hourly_log is trimmed.
+            "wind_bearing": [None] * 24,
             "tdd": [None] * 24,
             "actual_kwh": [None] * 24,
             # Log entries (clock hours) folded into each local-hour slot:
@@ -385,6 +389,9 @@ class DailyProcessor:
             hourly_vectors["hours"][hour] = count
             hourly_vectors["temp"][hour] = hourly_avg_temp
             hourly_vectors["wind"][hour] = hourly_avg_wind
+            hourly_vectors["wind_bearing"][hour] = mean_wind_bearing(
+                [e["wind_bearing"] for e in hour_entries if e.get("wind_bearing") is not None]
+            )
             hourly_vectors["tdd"][hour] = sum_tdd # Sum of TDD contributions
             hourly_vectors["actual_kwh"][hour] = sum_load
             if self.coordinator.solar_enabled:
@@ -1075,6 +1082,7 @@ class DailyProcessor:
             hourly_vectors = {
                 "temp": list(empty_vector),
                 "wind": list(empty_vector),
+                "wind_bearing": list(empty_vector),
                 "tdd": list(empty_vector),
                 "actual_kwh": list(empty_vector),
             }

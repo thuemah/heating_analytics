@@ -1118,6 +1118,8 @@ class HourlyProcessor:
                 getattr(obs, "cloud_avg", None),
             )
 
+            wind_direction = self.coordinator._collector.wind_direction()
+
             log_entry = {
                 "timestamp": self.coordinator._collector.start_time.isoformat() if self.coordinator._collector.start_time else current_time.isoformat(),
                 "hour": self.coordinator._collector.start_time.hour if self.coordinator._collector.start_time else current_time.hour,
@@ -1131,6 +1133,16 @@ class HourlyProcessor:
                 "inertia_temp": round(inertia_avg, 2),
                 "effective_wind": round(calculated_effective_wind, 2),
                 "wind_bucket": wind_bucket,
+                # Record only.  Absent (never 0, which is north) when the hour
+                # had no bearing or was calm.
+                **(
+                    {
+                        "wind_bearing": wind_direction[0],
+                        "wind_steadiness": round(wind_direction[1], 3),
+                    }
+                    if wind_direction is not None
+                    else {}
+                ),
                 "humidity": obs.avg_humidity,
                 "actual_kwh": round(total_energy_kwh, 3),
                 "expected_kwh": round(expected_kwh, 3),

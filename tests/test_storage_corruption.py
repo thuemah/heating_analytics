@@ -11,11 +11,10 @@ async def test_load_data_corrupted_json(hass: HomeAssistant):
     # Mock hass manually as the fixture is behaving as async_generator in this context (weird pytest interaction)
     # or just use MagicMock for hass completely to avoid fixture complexity for unit test.
     mock_hass = MagicMock()
-    mock_hass.components.persistent_notification = MagicMock()
-    mock_hass.components.persistent_notification.create = MagicMock()
     coordinator.hass = mock_hass
 
-    with patch("custom_components.heating_analytics.storage.Store") as mock_store_cls:
+    with patch("custom_components.heating_analytics.storage.Store") as mock_store_cls, \
+            patch("custom_components.heating_analytics.storage.persistent_notification") as notify:
         mock_store = mock_store_cls.return_value
         mock_store.async_load = AsyncMock(side_effect=Exception("Corrupted JSON"))
 
@@ -25,8 +24,38 @@ async def test_load_data_corrupted_json(hass: HomeAssistant):
         await storage.async_load_data()
 
         # Should catch exception and notify
-        mock_hass.components.persistent_notification.create.assert_called_once()
-        assert "Heating Analytics: Data Load Error" in mock_hass.components.persistent_notification.create.call_args[1]["title"]
+        notify.async_create.assert_called_once()
+        assert notify.async_create.call_args[0][0] is mock_hass
+        assert "Heating Analytics: Data Load Error" in notify.async_create.call_args[1]["title"]
+
+
+@pytest.mark.asyncio
+async def test_load_data_corrupt_file_notifies(hass: HomeAssistant):
+    """Empty load with a .corrupt file beside the store: glob off the loop, notify."""
+    coordinator = MagicMock()
+    coordinator.entry.data = {}
+    mock_hass = MagicMock()
+
+    async def _executor(func, *args):
+        return func(*args)
+
+    mock_hass.async_add_executor_job = AsyncMock(side_effect=_executor)
+    coordinator.hass = mock_hass
+
+    with patch("custom_components.heating_analytics.storage.Store") as mock_store_cls, \
+            patch("custom_components.heating_analytics.storage.persistent_notification") as notify, \
+            patch("glob.glob", return_value=["/config/.storage/x.corrupt.1"]) as glob_mock:
+        mock_store = mock_store_cls.return_value
+        mock_store.async_load = AsyncMock(return_value=None)
+        mock_store.path = "/config/.storage/x"
+
+        storage = StorageManager(coordinator)
+        await storage.async_load_data()
+
+        glob_mock.assert_called_once_with("/config/.storage/x.corrupt*")
+        mock_hass.async_add_executor_job.assert_any_call(glob_mock, "/config/.storage/x.corrupt*")
+        notify.async_create.assert_called_once()
+        assert notify.async_create.call_args[1]["notification_id"] == "heating_analytics_storage_corrupt"
 
 @pytest.mark.asyncio
 async def test_load_data_partial_missing(hass: HomeAssistant):

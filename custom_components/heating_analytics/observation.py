@@ -10,10 +10,12 @@ Per-unit learning strategies added in #776.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Protocol, runtime_checkable
 
+from .helpers import resultant_wind_bearing
 from .const import (
     MODE_HEATING,
     MODES_EXCLUDED_FROM_GLOBAL_LEARNING,
@@ -636,6 +638,9 @@ class ObservationCollector:
     __slots__ = (
         "wind_sum",
         "wind_values",
+        "wind_dir_x_sum",
+        "wind_dir_y_sum",
+        "wind_dir_weight",
         "temp_sum",
         "humidity_sum",
         "humidity_count",
@@ -673,6 +678,11 @@ class ObservationCollector:
         # any external references (aliases) remain valid.
         self.wind_sum: float = 0.0
         self.wind_values: list[float] = []
+        # Wind direction, record only: speed-weighted vector sums over the
+        # ticks that had a bearing.  See ``wind_direction``.
+        self.wind_dir_x_sum: float = 0.0
+        self.wind_dir_y_sum: float = 0.0
+        self.wind_dir_weight: float = 0.0
         self.temp_sum: float = 0.0
         self.humidity_sum: float = 0.0
         self.humidity_count: int = 0
@@ -734,6 +744,9 @@ class ObservationCollector:
         """
         self.wind_sum = 0.0
         self.wind_values.clear()
+        self.wind_dir_x_sum = 0.0
+        self.wind_dir_y_sum = 0.0
+        self.wind_dir_weight = 0.0
         self.temp_sum = 0.0
         self.humidity_sum = 0.0
         self.humidity_count = 0
@@ -782,10 +795,17 @@ class ObservationCollector:
         cloud_coverage: float | None = None,
         ghi: float | None = None,
         solar_data_time: str | None = None,
+        wind_speed: float = 0.0,
+        wind_bearing: float | None = None,
     ) -> None:
         """Record one minute's weather readings."""
         self.wind_sum += effective_wind
         self.wind_values.append(effective_wind)
+        if wind_bearing is not None and wind_speed > 0.0:
+            angle = math.radians(wind_bearing)
+            self.wind_dir_x_sum += wind_speed * math.sin(angle)
+            self.wind_dir_y_sum += wind_speed * math.cos(angle)
+            self.wind_dir_weight += wind_speed
         self.temp_sum += temp
         if humidity is not None:
             self.humidity_sum += humidity
@@ -818,6 +838,12 @@ class ObservationCollector:
             self.start_time = current_time.replace(
                 minute=0, second=0, microsecond=0
             )
+
+    def wind_direction(self) -> tuple[int, float] | None:
+        """The hour's ``(bearing, steadiness)``, ``None`` without a direction."""
+        return resultant_wind_bearing(
+            self.wind_dir_x_sum, self.wind_dir_y_sum, self.wind_dir_weight
+        )
 
     def accumulate_expected(
         self,

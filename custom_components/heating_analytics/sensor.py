@@ -1234,6 +1234,8 @@ class HeatingLastHourDeviationSensor(HeatingAnalyticsBaseSensor):
         last_hour_solar_impact = 0.0
         last_hour_aux_impact = 0.0
         last_hour_guest_impact = 0.0
+        last_hour_solar_heating_offset = 0.0
+        last_hour_solar_cooling_load = 0.0
         last_hour_timestamp = None
 
         if self.coordinator.model.hourly_log:

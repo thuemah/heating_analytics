@@ -24,6 +24,7 @@ from .helpers import (
     inertia_samples,
     inertia_temperatures,
     log_entry_instant,
+    parse_wind_bearing,
     weighted_inertia,
 )
 from .solar import SolarCalculator
@@ -1990,34 +1991,46 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         _LOGGER.info(f"Replacing sensor source: '{old_entity_id}' -> '{new_entity_id}'")
 
         # 1. Update In-Memory Configuration
-        try:
-            self.energy_sensors.remove(old_entity_id)
-        except ValueError:
-            pass
+        # Always into NEW lists: these are the very objects ``entry.data``
+        # holds, and a list changed in place makes the entry equal to the
+        # update below, so Home Assistant sees no change and never saves it.
+        # The unit keeps its position: CSV columns are numbered by it.
+        def _renamed(ids) -> list[str]:
+            return [new_entity_id if eid == old_entity_id else eid for eid in ids]
 
-        if new_entity_id not in self.energy_sensors:
-            self.energy_sensors.append(new_entity_id)
-
-        # Update Aux Affected Entities if applicable
-        if self.aux_affected_entities is not None and old_entity_id in self.aux_affected_entities:
-            try:
-                self.aux_affected_entities.remove(old_entity_id)
-                self._aux_affected_set.discard(old_entity_id)
-            except ValueError:
-                pass
-            if new_entity_id not in self.aux_affected_entities:
-                self.aux_affected_entities.append(new_entity_id)
-                self._aux_affected_set.add(new_entity_id)
+        self.energy_sensors = _renamed(self.energy_sensors)
+        if self.aux_affected_entities is not None:
+            self.aux_affected_entities = _renamed(self.aux_affected_entities)
+            self._aux_affected_set = set(self.aux_affected_entities)
+        self._screen_affected_set = frozenset(_renamed(self._screen_affected_set))
+        self._solar_affected_set = frozenset(_renamed(self._solar_affected_set))
+        self._tobit_live_entities = frozenset(_renamed(self._tobit_live_entities))
+        if self.mpc_managed_sensor == old_entity_id:
+            self.mpc_managed_sensor = new_entity_id
+        from .observation import build_strategies
+        self._unit_strategies = build_strategies(
+            energy_sensors=self.energy_sensors,
+            track_c_enabled=self.track_c_enabled,
+            mpc_managed_sensor=self.mpc_managed_sensor,
+        )
 
         # The user's heat-source type follows the unit.
         if old_entity_id in self.heat_source_user_types:
             self.heat_source_user_types[new_entity_id] = self.heat_source_user_types.pop(old_entity_id)
 
         # 2. Update Persistent Configuration (Config Entry)
-        new_data = self.entry.data.copy()
-        new_data["energy_sensors"] = self.energy_sensors
-        if CONF_AUX_AFFECTED_ENTITIES in new_data:
-            new_data[CONF_AUX_AFFECTED_ENTITIES] = self.aux_affected_entities
+        # Keys the entry lacks stay absent: they default to every sensor.
+        new_data = dict(self.entry.data)
+        for key in (
+            "energy_sensors",
+            CONF_AUX_AFFECTED_ENTITIES,
+            CONF_SCREEN_AFFECTED_ENTITIES,
+            CONF_SOLAR_AFFECTED_ENTITIES,
+        ):
+            if new_data.get(key) is not None:
+                new_data[key] = _renamed(new_data[key])
+        if new_data.get(CONF_MPC_MANAGED_SENSOR) == old_entity_id:
+            new_data[CONF_MPC_MANAGED_SENSOR] = new_entity_id
         if CONF_HEAT_SOURCE_TYPES in new_data:
             new_data[CONF_HEAT_SOURCE_TYPES] = dict(self.heat_source_user_types)
         self.hass.config_entries.async_update_entry(self.entry, data=new_data)
@@ -2041,6 +2054,19 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         _migrate_key(self._learning_buffer_per_unit, old_entity_id, new_entity_id)
         _migrate_key(self._learning_buffer_aux_per_unit, old_entity_id, new_entity_id) # New: Migrate unit aux buffer
         _migrate_key(self._learning_buffer_solar_per_unit, old_entity_id, new_entity_id) # New: Migrate unit solar buffer
+        _migrate_key(self._solar_coefficients_4d_per_unit, old_entity_id, new_entity_id)
+        _migrate_key(self._learning_buffer_solar_4d_per_unit, old_entity_id, new_entity_id)
+        _migrate_key(self._critical_elev_per_facade_per_unit, old_entity_id, new_entity_id)
+        _migrate_key(self._per_unit_min_base_thresholds, old_entity_id, new_entity_id)
+        _migrate_key(self._last_batch_fit_per_unit, old_entity_id, new_entity_id)
+        _migrate_key(self._tobit_sufficient_stats, old_entity_id, new_entity_id)
+        _migrate_key(self._collector.aux_breakdown, old_entity_id, new_entity_id)
+        _migrate_key(self._daily_aux_breakdown, old_entity_id, new_entity_id)
+        # Today's midnight forecast is shown per unit until the next midnight.
+        for field in ("unit_estimates", "unit_modes"):
+            unit_map = (self.forecast._midnight_forecast_snapshot or {}).get(field)
+            if isinstance(unit_map, dict):
+                _migrate_key(unit_map, old_entity_id, new_entity_id)
         _migrate_key(self._daily_individual, old_entity_id, new_entity_id)
         _migrate_key(self._lifetime_individual, old_entity_id, new_entity_id)
         _migrate_key(self._heat_source_state.setdefault("units", {}), old_entity_id, new_entity_id)
@@ -2376,6 +2402,23 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
             val = state.attributes.get(attribute)
             if val is not None:
                 return str(val)
+        return None
+
+    def _get_wind_bearing(self) -> float | None:
+        """Wind direction in degrees, primary weather entity then secondary.
+
+        Record only: written to the hourly log, read by no model path.
+        """
+        for entity_id in (
+            self.weather_entity,
+            self.entry.data.get(CONF_SECONDARY_WEATHER_ENTITY),
+        ):
+            state = self.hass.states.get(entity_id) if entity_id else None
+            if not state:
+                continue
+            bearing = parse_wind_bearing(state.attributes.get("wind_bearing"))
+            if bearing is not None:
+                return bearing
         return None
 
     def _calculate_weighted_inertia(self, temps: list) -> float:
@@ -3452,6 +3495,8 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
                 cloud_coverage=cloud,
                 ghi=ghi,
                 solar_data_time=solar_data_time,
+                wind_speed=wind_speed,
+                wind_bearing=self._get_wind_bearing(),
             )
         else:
             effective_wind = 0.0

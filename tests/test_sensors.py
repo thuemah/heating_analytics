@@ -436,6 +436,22 @@ async def test_last_hour_deviation_sensor(hass: HomeAssistant, mock_coordinator,
     assert attrs["model_updated"] is True
     assert attrs["model_updated_temp_category"] == "10"
 
+
+@pytest.mark.asyncio
+async def test_last_hour_deviation_sensor_empty_log(hass: HomeAssistant, mock_coordinator, mock_entry):
+    """A fresh install has no hourly log: the attributes must still build."""
+    mock_coordinator._hourly_log = []
+    mock_coordinator.data = {}
+
+    sensor = HeatingLastHourDeviationSensor(mock_coordinator, mock_entry)
+    sensor.hass = hass
+
+    attrs = sensor.extra_state_attributes
+
+    assert attrs["last_hour_solar_heating_offset_kwh"] == 0.0
+    assert attrs["last_hour_solar_cooling_load_kwh"] == 0.0
+    assert attrs["last_hour_timestamp"] is None
+
 @pytest.mark.asyncio
 async def test_device_daily_throttling(mock_coordinator, mock_entry):
     """Test that redundant attributes are removed and power is throttled."""

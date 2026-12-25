@@ -45,6 +45,8 @@ from .helpers import (
     unit_hour_reported_kwh,
     unit_learning_skip_reason,
 )
+# Home Assistant's diagnostics platform: it looks this name up in this module.
+from .config_entry_diagnostics import async_get_config_entry_diagnostics  # noqa: F401
 from .daily_processor import resmear_track_c_day
 from .learning import (
     compute_snr_weight,

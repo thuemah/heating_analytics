@@ -36,6 +36,63 @@ def convert_speed_to_ms(value: float, unit: str | None) -> float:
     _LOGGER.warning(f"Unknown speed unit: {unit}, assuming value is in m/s")
     return value
 
+_COMPASS_POINTS = (
+    "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+    "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW",
+)
+
+
+def parse_wind_bearing(raw) -> float | None:
+    """Degrees the wind comes from (0 = north, 90 = east), or ``None``.
+
+    Home Assistant's ``wind_bearing`` attribute is either a number of degrees
+    or a compass string.  Anything outside 0-360 is a provider's marker for
+    "variable" / "no data", not a direction.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return None
+    if isinstance(raw, str):
+        point = raw.strip().upper()
+        if point in _COMPASS_POINTS:
+            return _COMPASS_POINTS.index(point) * 22.5
+    try:
+        degrees = float(raw)
+    except ValueError:
+        return None
+    if not 0.0 <= degrees <= 360.0:  # also rejects NaN
+        return None
+    return degrees % 360.0
+
+
+def resultant_wind_bearing(x: float, y: float, weight: float) -> tuple[int, float] | None:
+    """Mean direction and steadiness of a sum of wind vectors.
+
+    ``x`` / ``y`` are the sums of ``w * sin(bearing)`` / ``w * cos(bearing)``
+    and ``weight`` the sum of ``w``.  Bearings are circular, so this is the
+    only valid way to average them: the arithmetic mean of 350 and 10 is 180.
+    Returns ``(whole degrees 0-359, steadiness 0-1)``, or ``None`` when there
+    is no direction: nothing recorded, calm, or vectors that cancel out.
+    """
+    if weight <= 0.0:
+        return None
+    steadiness = math.hypot(x, y) / weight
+    if steadiness < 1e-6:
+        return None
+    bearing = round(math.degrees(math.atan2(x, y))) % 360
+    return bearing, min(1.0, steadiness)
+
+
+def mean_wind_bearing(bearings: list[float]) -> int | None:
+    """Circular mean of equally weighted bearings, ``None`` when undefined."""
+    angles = [math.radians(b) for b in bearings]
+    result = resultant_wind_bearing(
+        sum(math.sin(a) for a in angles),
+        sum(math.cos(a) for a in angles),
+        float(len(angles)),
+    )
+    return result[0] if result is not None else None
+
+
 def coerce_config_float(value, default: float, name: str) -> float:
     """Coerce a raw config scalar to a finite float, or fall back loudly.
 

@@ -10,6 +10,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from homeassistant.components import persistent_notification
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 from homeassistant.helpers.storage import Store
@@ -35,6 +36,7 @@ from .const import (
 )
 from .helpers import (
     coerce_config_float,
+    inertia_temperatures,
     finite_float,
     hour_start_utc,
     infer_tdd_balance_point,
@@ -731,10 +733,13 @@ class StorageManager:
                 # Notify user if storage was corrupt (HA moves to .corrupt file)
                 storage_path = self._store.path
                 import glob
-                corrupt_files = glob.glob(f"{storage_path}.corrupt*")
+                corrupt_files = await self.coordinator.hass.async_add_executor_job(
+                    glob.glob, f"{storage_path}.corrupt*"
+                )
                 if corrupt_files:
                     _LOGGER.error(f"Corrupt storage file detected: {corrupt_files[0]}")
-                    self.coordinator.hass.components.persistent_notification.create(
+                    persistent_notification.async_create(
+                        self.coordinator.hass,
                         title="Heating Analytics: Storage Corruption Detected",
                         message=(
                             f"The storage file was corrupted and has been moved to:\n\n"
@@ -1156,6 +1161,8 @@ class StorageManager:
                     self.coordinator._collector.start_time = saved_hour
                     self.coordinator._collector.wind_sum = aggregates.get("wind_sum", 0.0)
                     self.coordinator._collector.wind_values = aggregates.get("wind_values", [])
+                    for field in ("wind_dir_x_sum", "wind_dir_y_sum", "wind_dir_weight"):
+                        setattr(self.coordinator._collector, field, aggregates.get(field, 0.0))
                     self.coordinator._collector.temp_sum = aggregates.get("temp_sum", 0.0)
                     self.coordinator._collector.solar_sum = aggregates.get("solar_sum", 0.0)
                     self.coordinator._collector.bucket_counts = aggregates.get("bucket_counts", {"normal": 0, "high_wind": 0, "extreme_wind": 0, "with_auxiliary_heating": 0})
@@ -1411,7 +1418,8 @@ class StorageManager:
         except Exception as e:  # noqa: BLE001 — top-level storage load boundary; surfaces via persistent_notification
             _LOGGER.error(f"Error loading data: {e}", exc_info=True)
             # Notify user of unexpected load errors
-            self.coordinator.hass.components.persistent_notification.create(
+            persistent_notification.async_create(
+                self.coordinator.hass,
                 title="Heating Analytics: Data Load Error",
                 message=(
                     f"Failed to load stored data due to an unexpected error:\n\n"
@@ -1496,6 +1504,9 @@ class StorageManager:
                         "hour_start": self.coordinator._collector.start_time.isoformat() if self.coordinator._collector.start_time else None,
                         "wind_sum": self.coordinator._collector.wind_sum,
                         "wind_values": self.coordinator._collector.wind_values,
+                        "wind_dir_x_sum": self.coordinator._collector.wind_dir_x_sum,
+                        "wind_dir_y_sum": self.coordinator._collector.wind_dir_y_sum,
+                        "wind_dir_weight": self.coordinator._collector.wind_dir_weight,
                         "temp_sum": self.coordinator._collector.temp_sum,
                         "solar_sum": self.coordinator._collector.solar_sum,
                         "bucket_counts": self.coordinator._collector.bucket_counts,
@@ -2080,6 +2091,8 @@ class StorageManager:
                 "inertia_temp": log_entry["inertia_temp"],
                 "effective_wind": log_entry["effective_wind"],
                 "wind_bucket": log_entry["wind_bucket"],
+                "wind_bearing": log_entry.get("wind_bearing"),
+                "wind_steadiness": log_entry.get("wind_steadiness"),
                 "actual_kwh": log_entry["actual_kwh"],
                 "expected_kwh": log_entry["expected_kwh"],
                 "forecasted_kwh": log_entry.get("forecasted_kwh", 0.0),
@@ -2168,6 +2181,7 @@ class StorageManager:
                     for h in range(24):
                         vector_fields.append(f"vec_temp_{h:02d}")
                         vector_fields.append(f"vec_wind_{h:02d}")
+                        vector_fields.append(f"vec_wind_bearing_{h:02d}")
                         vector_fields.append(f"vec_actual_{h:02d}")
                     valid_fieldnames.extend(vector_fields)
 
@@ -2190,12 +2204,14 @@ class StorageManager:
                         if vectors and isinstance(vectors, dict):
                             v_temp = vectors.get("temp", [])
                             v_wind = vectors.get("wind", [])
+                            v_bearing = vectors.get("wind_bearing", [])
                             # Handle both legacy 'load' and new 'actual_kwh'
                             v_actual = vectors.get("actual_kwh", vectors.get("load", []))
 
                             for h in range(24):
                                 if h < len(v_temp): row[f"vec_temp_{h:02d}"] = v_temp[h]
                                 if h < len(v_wind): row[f"vec_wind_{h:02d}"] = v_wind[h]
+                                if h < len(v_bearing): row[f"vec_wind_bearing_{h:02d}"] = v_bearing[h]
                                 if h < len(v_actual): row[f"vec_actual_{h:02d}"] = v_actual[h]
 
                         writer.writerow(row)
@@ -2213,8 +2229,13 @@ class StorageManager:
 
                 # Determine columns dynamically
                 # Base columns
-                base_sample = data[0]
-                fieldnames = [k for k in base_sample.keys() if not isinstance(base_sample[k], dict)]
+                # From every entry, not the first: optional fields (wind
+                # bearing, dni, ...) and fields added by an update are missing
+                # from some hours, and the oldest hour must not decide.
+                nested = {k for e in data for k, v in e.items() if isinstance(v, dict)}
+                fieldnames = [
+                    k for k in dict.fromkeys(k for e in data for k in e) if k not in nested
+                ]
 
                 # Add unit columns
                 units = self.coordinator.energy_sensors
@@ -2300,7 +2321,6 @@ class StorageManager:
 
             new_log_entries = []
             learning_count = 0
-            temp_history = []
 
             for row in all_rows:
                 try:
@@ -2428,31 +2448,44 @@ class StorageManager:
                             entry["dhi"] = round(dhi, 2)
                         new_log_entries.append(entry)
 
-                        # Track A: per-hour learning (only when daily_learning_mode is off)
-                        if update_model and kwh is not None and not self.coordinator.daily_learning_mode:
-                            if len(temp_history) >= 4:
-                                temp_history.pop(0)
-                            temp_history.append(temp)
-                            inertia_avg = sum(temp_history) / len(temp_history)
-                            temp_key = str(int(round(inertia_avg)))
-
-                            status = self.coordinator.learning.learn_from_historical_import(
-                                temp_key=temp_key,
-                                wind_bucket=wind_bucket,
-                                actual_kwh=kwh,
-                                is_aux_active=is_aux,
-                                correlation_data=self.coordinator._correlation_data,
-                                aux_coefficients=self.coordinator._aux_coefficients,
-                                learning_rate=self.coordinator.learning_rate,
-                                get_predicted_kwh_fn=self.coordinator._get_predicted_kwh,
-                                actual_temp=temp,
-                            )
-                            if "skipped" not in status:
-                                learning_count += 1
-
                 except (ValueError, KeyError) as e:
                     _LOGGER.warning(f"Skipping row in CSV due to processing error: {e}. Row: {row}")
                     continue
+
+            # Inertia temperature on the axis every other path uses ("One
+            # inertia axis"): the whole kernel over the hourly history, cut
+            # at a gap > tau.  The logged hours count as history, so an
+            # import that ends where live logging starts is warmed up by
+            # it and vice versa.  Both learning passes below key on it.
+            if not weather_only_mode and new_log_entries:
+                existing = list(self.coordinator._hourly_log or [])
+                inertia = inertia_temperatures(
+                    existing + new_log_entries,
+                    self.coordinator.inertia_weights,
+                    self.coordinator.inertia_tau,
+                )[len(existing):]
+                for entry, value in zip(new_log_entries, inertia):
+                    if value is not None:
+                        entry["inertia_temp"] = round(value, 2)
+                        entry["temp_key"] = str(int(round(value)))
+
+            # Track A: per-hour learning (only when daily_learning_mode is off)
+            if update_model and not weather_only_mode and not self.coordinator.daily_learning_mode:
+                for entry in new_log_entries:
+                    temp_key = entry.get("temp_key", str(int(round(entry["temp"]))))
+                    status = self.coordinator.learning.learn_from_historical_import(
+                        temp_key=temp_key,
+                        wind_bucket=entry["wind_bucket"],
+                        actual_kwh=entry["actual_kwh"],
+                        is_aux_active=entry["auxiliary_active"],
+                        correlation_data=self.coordinator._correlation_data,
+                        aux_coefficients=self.coordinator._aux_coefficients,
+                        learning_rate=self.coordinator.learning_rate,
+                        get_predicted_kwh_fn=self.coordinator._get_predicted_kwh,
+                        actual_temp=entry["temp"],
+                    )
+                    if "skipped" not in status:
+                        learning_count += 1
 
             # Daily learning: batch per day using strategy dispatch (#776).
             # CSV imports don't have Track C distribution, so all sensors are

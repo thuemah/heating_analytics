@@ -136,6 +136,7 @@ If you have past energy/weather data, jump-start the learning process:
 | `cloud_coverage` | Solar model — determines how much solar energy reaches windows | Maps from weather condition text (e.g. "sunny" → 0%, "partlycloudy" → 50%, "cloudy" → 85%), then falls back to 50% if condition is unknown. This coarse estimate significantly reduces solar model accuracy. |
 | `direct_normal_irradiance` + `diffuse_radiation` | Direct and diffuse sunlight for the 4D solar model | The 4D model falls back to an estimate from `cloud_coverage`, where it is worse than the standard 3D model. A local irradiance (GHI) sensor, configured in the integration settings, takes precedence over both. |
 | `wind_gust_speed` | Wind gust compensation (higher accuracy wind penalty) | Ignored — only sustained wind speed is used |
+| `wind_bearing` | Recorded per hour for later analysis; not used by the model | No direction is recorded |
 | `humidity` | Per-hour COP defrost penalty (Track C) | 50% default — defrost may under/over-trigger |
 | `forecast` | 7-day hourly energy forecast | No forecast sensors available |
 
@@ -627,7 +628,8 @@ Use this when a sensor entity ID changes — for example, after a hardware repla
 **What gets migrated:**
 - All learned correlation data and temperature/wind bucket history
 - Learning buffers (warm-start data)
-- Auxiliary and solar coefficients
+- Auxiliary and solar coefficients, shading limits and the calibrated minimum consumption
+- The unit's settings: whether auxiliary heating, sun and screens affect it, and whether it is the MPC-managed sensor
 - Unit operating modes
 - Observation counts and hourly delta/expected vectors
 - Daily and lifetime individual statistics
@@ -1077,13 +1079,18 @@ data:
 - The system filters out most false positives automatically
 - Reduce sensitivity if needed
 
+**Reporting a problem**
+- Open **Settings → Devices & Services → Heating Analytics**, choose **Download diagnostics** in the three-dot menu, and attach the file to your issue.
+- It contains your settings, the size and range of the learned model, each unit's coefficients and statistics about the logged history.
+- Sensors are numbered (`unit_0`, `unit_1`, …) and names and other text settings are redacted. Your hourly consumption is not included.
+
 ---
 
 ## Logging & History
 
 **Hourly Logging:**
 - Keeps detailed log with configurable retention (90 / 180 / 365 days, default 90)
-- Includes: temperature, wind, humidity, expected vs actual energy, per-unit energy and modes, and which units' meters reported
+- Includes: temperature, wind, wind direction (when the weather entity supplies it), humidity, expected vs actual energy, per-unit energy and modes, and which units' meters reported
 - Available attributes on `sensor.heating_analytics_last_hour_deviation`:
   - `model_updated_temp_category`: Temperature bucket used for learning
   - `model_value_before/after`: Model prediction before/after update
