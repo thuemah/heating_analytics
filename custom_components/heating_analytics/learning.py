@@ -37,7 +37,6 @@ from .const import (
     SOLAR_DEAD_ZONE_THRESHOLD,
     SOLAR_LEARNING_MIN_BASE,
     SOLAR_SHUTDOWN_MIN_BASE,
-    SOLAR_SHUTDOWN_MIN_MAGNITUDE,
     OBSTRUCTION_FIT_LOW_MIN_ELEV_DEG,
     OBSTRUCTION_FIT_LOW_MAX_ELEV_DEG,
     OBSTRUCTION_FIT_HIGH_MIN_ELEV_DEG,
@@ -1058,10 +1057,8 @@ class LearningManager:
         avg_temp = obs.avg_temp
         total_energy_kwh = obs.learning_energy_kwh
         base_expected_kwh = obs.base_expected_kwh
-        solar_impact = obs.effective_solar_impact
         avg_solar_vector = obs.solar_vector
         is_aux_active = obs.is_aux_dominant
-        hourly_bucket_counts = obs.bucket_counts
         hourly_sample_count = obs.sample_count
         hourly_delta_per_unit = obs.unit_breakdown
         hourly_expected_per_unit = obs.unit_expected
@@ -1101,7 +1098,6 @@ class LearningManager:
         learning_rate = config.learning_rate
         balance_point = config.balance_point
         energy_sensors = config.energy_sensors
-        aux_impact = config.aux_impact
         solar_calculator = config.solar_calculator
         get_predicted_unit_base_fn = config.get_predicted_unit_base_fn
         aux_affected_entities = config.aux_affected_entities
@@ -1166,6 +1162,11 @@ class LearningManager:
             should_run_per_unit = True # Allow per-unit (selective)
             learning_status = "cooldown_post_aux"
             _LOGGER.debug(f"Learning Cooldown Active: Global Base Model locked (T={temp_key} W={wind_bucket})")
+        elif config.global_learning_paused:
+            # The hour's total lacks a significant unit's energy: neither the
+            # base nor ``implied_aux = base - actual`` can be learned from it.
+            should_run_per_unit = True
+            learning_status = "paused_missing_sensor"
         else:
             model_updated = True
             should_run_per_unit = True
@@ -1397,7 +1398,7 @@ class LearningManager:
                         if len(buffer_list) >= LEARNING_BUFFER_THRESHOLD:
                             avg_val = sum(buffer_list) / len(buffer_list)
                             new_base_prediction = avg_val
-                            _LOGGER.info(f"Global Buffered Learning [Jump Start]: T={temp_key} W={wind_bucket} -> {new_base_prediction:.3f} kWh (Avg of {len(buffer_list)} samples)")
+                            _LOGGER.debug(f"Global Buffered Learning [Jump Start]: T={temp_key} W={wind_bucket} -> {new_base_prediction:.3f} kWh (Avg of {len(buffer_list)} samples)")
                             if temp_key not in correlation_data:
                                 correlation_data[temp_key] = {}
                             correlation_data[temp_key][wind_bucket] = round(new_base_prediction, 5)
@@ -2383,7 +2384,7 @@ class LearningManager:
                             entity_id,
                         )
                         return
-                    _LOGGER.info(
+                    _LOGGER.debug(
                         "Buffered Unit Solar Learning [Jump Start]: %s [%s] -> %s "
                         "(3D Least Squares, %d samples, damping=%s)",
                         entity_id, regime, new_coeff, len(buffer_list),
@@ -2412,7 +2413,7 @@ class LearningManager:
                         * COLD_START_SOLAR_DAMPING
                         for k in range(n_dim)
                     }
-                    _LOGGER.info(
+                    _LOGGER.debug(
                         "4D shadow cold-start jump start: %s [%s] -> %s "
                         "(4x4 LS, n=%d, damping=%.2f)",
                         entity_id, regime, new_coeff, len(buffer_list),
@@ -2792,7 +2793,7 @@ class LearningManager:
                 avg_val = sum(buffer_list) / len(buffer_list)
                 new_pred_unit = avg_val
 
-                _LOGGER.info(f"Buffered Learning [Jump Start]: {entity_id} T={temp_key} W={wind_bucket} -> {new_pred_unit:.3f} kWh (Avg of {len(buffer_list)} samples)")
+                _LOGGER.debug(f"Buffered Learning [Jump Start]: {entity_id} T={temp_key} W={wind_bucket} -> {new_pred_unit:.3f} kWh (Avg of {len(buffer_list)} samples)")
 
                 self._update_unit_correlation(entity_id, temp_key, wind_bucket, new_pred_unit, correlation_data_per_unit)
                 self._increment_observation_count(entity_id, temp_key, wind_bucket, observation_counts)
@@ -2883,7 +2884,7 @@ class LearningManager:
                 avg_val = sum(buffer_list) / len(buffer_list)
                 new_coeff = min(avg_val, base_model_value)  # Clamp to base model
 
-                _LOGGER.info(f"Buffered Unit Aux Learning [Jump Start]: {entity_id} T={temp_key} W={wind_bucket} -> {new_coeff:.3f} kW Reduction")
+                _LOGGER.debug(f"Buffered Unit Aux Learning [Jump Start]: {entity_id} T={temp_key} W={wind_bucket} -> {new_coeff:.3f} kW Reduction")
                 self._update_unit_aux_coefficient(entity_id, temp_key, wind_bucket, new_coeff, aux_coefficients_per_unit)
                 buffer_list.clear()
             else:
@@ -3455,7 +3456,7 @@ class LearningManager:
                     correlation_data[h_temp_key][h_wind_bucket] = round(avg_val, 5)
                     buffer_list.clear()
                     bucket_updates += 1
-                    _LOGGER.info(f"Strategy Learning [Jump Start]: T={h_temp_key} W={h_wind_bucket} -> {avg_val:.3f} kWh")
+                    _LOGGER.debug(f"Strategy Learning [Jump Start]: T={h_temp_key} W={h_wind_bucket} -> {avg_val:.3f} kWh")
                 else:
                     _LOGGER.debug(f"Strategy Learning [Buffering]: T={h_temp_key} W={h_wind_bucket} -> Sample {len(buffer_list)}/{LEARNING_BUFFER_THRESHOLD}")
             else:
@@ -3803,7 +3804,7 @@ class LearningManager:
         }
 
     # -------------------------------------------------------------------------
-    # Retrain-time helpers (NLMS replay + on-the-fly solar_normalization_delta)
+    # Retrain-time helpers (NLMS replay)
     # -------------------------------------------------------------------------
 
     @staticmethod
@@ -3831,75 +3832,6 @@ class LearningManager:
         )
         magnitude = (pot_s * pot_s + pot_e * pot_e + pot_w * pot_w) ** 0.5
         return (pot_s, pot_e, pot_w), magnitude
-
-    def compute_on_the_fly_solar_delta(
-        self,
-        entry: dict,
-        *,
-        solar_calculator,
-        screen_config,
-        solar_coefficients_per_unit: dict,
-        energy_sensors: list[str],
-    ) -> float:
-        """Recompute ``solar_normalization_delta`` for a single hour using
-        the CURRENT solar coefficients rather than the stored value.
-
-        ``solar_normalization_delta`` is live-computed as
-        ``solar_heating_applied - solar_cooling_applied`` from
-        ``calculate_total_power``'s saturation-aware breakdown.  During
-        retrain we don't replay that full pipeline — we approximate by
-        summing per-unit ``coeff · potential`` and signing by mode.  The
-        approximation ignores saturation (solar impact clamped at unit
-        base demand).  In heating-dominated regimes during spring retrain
-        this is accurate; saturation is rare on mild days.  The stored
-        delta this replaces carried far worse error: it was computed with
-        whatever (possibly wildly wrong) coefficient was live at log time.
-
-        Mode resolution mirrors :func:`_compute_excluded_mode_energy` and
-        :func:`statistics.py._get_unit_mode_for_hour`: the log's
-        ``unit_modes`` dict only stores entries whose mode is NOT
-        ``MODE_HEATING`` (coordinator.py filters the default out to
-        reduce log clutter).  Iterating ``unit_modes.items()`` therefore
-        walks only the non-heating minority — on any all-heating hour
-        (the dominant case) the dict is empty and the function returns
-        zero.  Historical bug: retrain's Pass 3 refinement silently
-        reverted to Pass 1 priming behaviour because this function
-        always returned 0 for the typical hour.  The fix iterates
-        ``energy_sensors`` (the canonical list of tracked units) and
-        resolves each sensor's mode by treating absence from
-        ``unit_modes`` as ``MODE_HEATING`` implicitly.
-        """
-        (pot_s, pot_e, pot_w), magnitude = self._reconstruct_potential(
-            entry, solar_calculator, screen_config
-        )
-        if magnitude <= 0.01:
-            return 0.0
-        unit_modes = entry.get("unit_modes", {}) or {}
-        heating_total = 0.0
-        cooling_total = 0.0
-        for entity_id in energy_sensors:
-            mode = unit_modes.get(entity_id, MODE_HEATING)
-            regime = _solar_coeff_regime(mode)
-            if regime is None:
-                # OFF / DHW / unknown — no solar contribution
-                continue
-            entity_coeffs = solar_coefficients_per_unit.get(entity_id)
-            if not isinstance(entity_coeffs, dict):
-                continue
-            coeff = entity_coeffs.get(regime)
-            if not isinstance(coeff, dict):
-                continue
-            impact = max(
-                0.0,
-                coeff.get("s", 0.0) * pot_s
-                + coeff.get("e", 0.0) * pot_e
-                + coeff.get("w", 0.0) * pot_w,
-            )
-            if mode in (MODE_HEATING, MODE_GUEST_HEATING):
-                heating_total += impact
-            elif mode in (MODE_COOLING, MODE_GUEST_COOLING):
-                cooling_total += impact
-        return heating_total - cooling_total
 
     def replay_solar_nlms(
         self,
@@ -3955,7 +3887,7 @@ class LearningManager:
         return looks suspicious (e.g. zero on a real install that was
         expected to have qualifying hours).
         """
-        from .observation import DirectMeter, WeightedSmear
+        from .observation import WeightedSmear
         strategies = unit_strategies or {}
         # ``daily_history`` retained in signature for call-site stability;
         # no longer consumed because WeightedSmear sensors are skipped
@@ -6237,7 +6169,6 @@ class LearningManager:
             candidate_entities = [
                 e for e in candidate_entities if e in solar_affected
             ]
-        candidate_set = set(candidate_entities)
 
         # Per-(entity, facade) sample lists, per-regime counters, and
         # shutdown-constraint elevations.  Shutdown samples participate

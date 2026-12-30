@@ -52,3 +52,6 @@ secrets.yaml
 test_data_import.csv
 old_package.md
 dasboard_spesific
+
+# Local release notes for the maintainer
+/RELEASE.md

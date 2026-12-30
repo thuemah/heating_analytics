@@ -1,174 +1,91 @@
+# Names and descriptions are in translations/*.json (`services`, `selector`).
+
 import_from_csv:
-  name: Import from CSV
-  description: Import historical data from a CSV file into the learning model.
   fields:
     entity_id:
-      name: Entity
-      description: A Heating Analytics sensor belonging to the instance you want to import into. Leave empty to target the first available instance.
       selector:
         entity:
           integration: heating_analytics
     file_path:
-      name: File path
-      description: The absolute path to the CSV file on the server. Must be inside the Home Assistant config directory or a directory listed in allowlist_external_dirs.
       required: true
       selector:
         text:
     column_mapping:
-      name: Column Mapping
-      description: JSON object mapping CSV column names to 'timestamp', 'energy', 'temperature', 'wind_speed', and optionally 'wind_gust', 'cloud_coverage', 'is_auxiliary', 'direct_normal_irradiance', 'diffuse_radiation'. Only 'timestamp' and 'temperature' are required (omit 'energy' for weather-only enrichment of existing log entries).
       required: true
       selector:
         object:
     update_model:
-      name: Update Learning Model
-      description: >-
-        Controls whether the imported data is used to train the energy consumption model.
-        true (default): imports data into history/graphs AND trains the correlation model — use this for a full cold-start import.
-        false: imports data into history and graphs ONLY, leaving your existing learned model completely untouched.
-        Set to false when filling in missing historical periods (e.g. weather reference data for the Model Comparison sensor) so that the import does not overwrite correlations your model has already learned from live data.
       default: true
       selector:
         boolean:
 
 export_to_csv:
-  name: Export to CSV
-  description: Export data (Daily History or Hourly Log) to a CSV file.
   fields:
     entity_id:
-      name: Entity
-      description: A Heating Analytics sensor belonging to the instance you want to export from. Leave empty to target the first available instance.
       selector:
         entity:
           integration: heating_analytics
     file_path:
-      name: File path
-      description: The absolute path where the CSV file will be saved (e.g., /config/heating_data.csv). Must be inside the Home Assistant config directory or a directory listed in allowlist_external_dirs.
       required: true
       selector:
         text:
     export_type:
-      name: Export Type
-      description: Type of data to export ('daily' or 'hourly').
       required: true
       selector:
         select:
           options:
             - daily
             - hourly
+          translation_key: export_type
 
 retrain_from_history:
-  name: Retrain Model from History
-  description: >-
-    Retrains the learning model using the existing hourly log — no CSV file required.
-    In Track A mode (standard hourly learning), each logged hour is replayed through
-    the same per-hour EMA path used during live operation.
-    In Track B mode (Daily Learning Mode), hours are grouped by calendar day and the
-    same nightly batch EMA is applied; thermal mass correction is applied automatically
-    when an Indoor Temperature Sensor is configured and indoor_temp values are present
-    in the log.
-    Useful after changing learning_rate, balance_point, wind thresholds, or after a
-    manual model reset.
   fields:
     entity_id:
-      name: Entity
-      description: A Heating Analytics sensor belonging to the instance you want to retrain. Leave empty to target the first available instance.
       selector:
         entity:
           integration: heating_analytics
     days_back:
-      name: Days Back
-      description: Limit retraining to the most recent N days of logged data. Leave empty to use all available history (up to 90 days in log).
       selector:
         number:
           min: 1
           max: 730
           mode: box
     reset_first:
-      name: Reset Model First
-      description: >-
-        If true, clears all existing learned correlation data and the U-coefficient before
-        retraining. Use this for a full cold-start rebuild from history.
-        If false (default), retraining refines the existing model via EMA.
-        The rebuild uses only the hourly log, which is kept for the configured
-        retention period. Temperatures the log does not cover, often the coldest
-        winter days, lose their learned values and cannot be rebuilt. Preview it
-        with dry_run first.
-      default: false
-      selector:
-        boolean:
-    experimental_cop_smear:
-      name: COP-Weighted Smearing (experimental)
-      description: >-
-        For Track B installations with MPC COP parameters available: distributes
-        daily energy across 24 hours using per-hour COP weights instead of flat
-        q/24. Produces up to 24 temperature buckets per day instead of one.
-        Requires heatpump_mpc integration with get_cop_params service.
-        No effect on Track A or Track C.
       default: false
       selector:
         boolean:
     dry_run:
-      name: Dry Run (preview only)
-      description: >-
-        If true, runs exactly the same retrain on a copy of the model and writes
-        nothing: the model, the stored data and the history are left as they are,
-        and nothing is saved. The response adds what the retrain would change:
-        base buckets added, removed and changed (overall, per 5 °C band and wind
-        bucket, and per unit), aux coefficients, solar coefficients before and
-        after, the U-coefficient, and the effect on predictions over the last 30
-        days (modelled kWh before and after, per day and per temperature band,
-        and the fit on the hours the retrain learns from). Predictions are set
-        against the consumption the model learns from: energy used in guest,
-        off and hot-water mode is taken off and shown separately, since the
-        model does not predict it. Combine with reset_first to preview a full
-        rebuild.
       default: false
       selector:
         boolean:
+    more_options:
+      collapsed: true
+      fields:
+        experimental_cop_smear:
+          default: false
+          selector:
+            boolean:
 
 retrain_unit_from_history:
-  name: Retrain Unit From History
-  description: >-
-    Targeted per-unit base-coefficient retrain from the hourly log.
-    Only this entity's per-unit ``correlation_data_per_unit`` slice is
-    affected; aux and solar per-unit state are untouched (use the
-    dedicated solar services for those).  Default is "nudge" — replay
-    on top of existing buckets.  Set ``reset_first`` to wipe this
-    entity's slice before replay.  Set ``dry_run`` to report the
-    would-be diff without writing.
   fields:
     entity_id:
-      name: Instance
-      description: A Heating Analytics sensor belonging to the instance you want to target. Leave empty for the first available instance.
       selector:
         entity:
           integration: heating_analytics
     unit_entity_id:
-      name: Unit Sensor
-      description: The energy sensor (per-unit) to retrain. Must be one of the integration's configured energy_sensors.
       required: true
       selector:
         entity:
           domain: sensor
     reset_first:
-      name: Reset First (this unit only)
-      description: >-
-        If true, clears this entity's per-unit base correlation data and
-        learning buffer before replay.  If false (default, "nudge"), replay
-        applies EMA steps on top of the existing state.
       default: false
       selector:
         boolean:
     dry_run:
-      name: Dry Run
-      description: If true, computes the diff diagnostic without writing to state.
       default: false
       selector:
         boolean:
     days_back:
-      name: Days Back
-      description: Limit replay to the most recent N days of logged data.  Leave empty to use all available history.
       selector:
         number:
           min: 1
@@ -176,168 +93,104 @@ retrain_unit_from_history:
           mode: box
 
 reset_learning_data:
-  name: Reset Learning Data
-  description: Reset all learned correlation data and start fresh. If no entity is selected the first available instance is targeted.
   fields:
     entity_id:
-      name: Entity
-      description: A Heating Analytics sensor belonging to the instance you want to reset. Leave empty to target the first available instance.
       selector:
         entity:
           integration: heating_analytics
 
 reset_forecast_accuracy:
-  name: Reset Forecast Accuracy
-  description: Reset the forecast accuracy tracking history (forecast vs actual). This clears the "Forecast History" tab but preserves energy logs. If no entity is selected the first available instance is targeted.
   fields:
     entity_id:
-      name: Entity
-      description: A Heating Analytics sensor belonging to the instance you want to reset. Leave empty to target the first available instance.
       selector:
         entity:
           integration: heating_analytics
 
 backup_data:
-  name: Full System Backup
-  description: Create a full backup of the system state (Learning Model, History, Logs, Settings) to a JSON file.
   fields:
     entity_id:
-      name: Entity
-      description: A Heating Analytics sensor belonging to the instance you want to back up. Leave empty to target the first available instance.
       selector:
         entity:
           integration: heating_analytics
     file_path:
-      name: File path
-      description: The absolute path where the backup JSON file will be saved (e.g., /config/heating_backup.json). Must be inside the Home Assistant config directory or a directory listed in allowlist_external_dirs.
       required: true
       selector:
         text:
 
 restore_data:
-  name: Full System Restore
-  description: "Restore the system state from a full backup JSON file. WARNING: This will overwrite all current data for the targeted instance!"
   fields:
     entity_id:
-      name: Entity
-      description: A Heating Analytics sensor belonging to the instance you want to restore into. Leave empty to target the first available instance.
       selector:
         entity:
           integration: heating_analytics
     file_path:
-      name: File path
-      description: The absolute path to the backup JSON file. Must be inside the Home Assistant config directory or a directory listed in allowlist_external_dirs.
       required: true
       selector:
         text:
 
 reset_unit_learning_data:
-  name: Reset Unit Learning Data
-  description: Reset the learned correlation model for a specific heating unit. This forces the unit back into 'Cold Start' mode, allowing buffered data to be applied or new data to be collected.
   fields:
     entity_id:
-      name: Entity
-      description: The heating unit energy sensor to reset (e.g., sensor.heating_floor_energy).
       required: true
       selector:
         entity:
           domain: sensor
 
 replace_sensor_source:
-  name: Replace Sensor Source
-  description: Replace a heating unit's energy sensor with a new one, migrating all historical data and learning models to the new entity ID.
   fields:
     entity_id:
-      name: Instance
-      description: A Heating Analytics sensor belonging to the instance you want to update. Leave empty to apply to all instances that contain the old sensor.
       selector:
         entity:
           integration: heating_analytics
     old_entity_id:
-      name: Old Entity
-      description: The entity ID of the old energy sensor to be replaced (e.g., sensor.old_heater).
       required: true
       selector:
         entity:
           domain: sensor
     new_entity_id:
-      name: New Entity
-      description: The entity ID of the new energy sensor (e.g., sensor.new_heater).
       required: true
       selector:
         entity:
           domain: sensor
 
 compare_periods:
-  name: Compare Periods
-  description: "Compare two historical periods. Period 1 is the current/recent period, Period 2 is the reference/baseline. Deltas show P1 relative to P2 (positive = P1 is higher)."
   fields:
     entity_id:
-      name: Entity
-      description: A Heating Analytics sensor belonging to the instance you want to compare. Leave empty to target the first available instance.
       selector:
         entity:
           integration: heating_analytics
     period_1_start:
-      name: Period 1 Start (Current)
-      description: "Start date for the current/recent period (e.g., '2026-01-01')."
       required: true
       selector:
         date:
     period_1_end:
-      name: Period 1 End (Current)
-      description: "End date for the current/recent period (e.g., '2026-01-31')."
       required: true
       selector:
         date:
     period_2_start:
-      name: Period 2 Start (Reference)
-      description: "Start date for the reference/baseline period (e.g., '2025-01-01')."
       required: true
       selector:
         date:
     period_2_end:
-      name: Period 2 End (Reference)
-      description: "End date for the reference/baseline period (e.g., '2025-01-31')."
       required: true
       selector:
         date:
 
 reset_solar_learning:
-  name: Reset Solar Learning
-  description: >-
-    Reset the learned solar coefficients for a specific unit or all units
-    within an instance. Optionally refit coefficients from the stored hourly
-    log immediately after reset — a "solar-only retrain" that leaves the
-    base model and U-coefficient untouched.
   fields:
     entity_id:
-      name: Instance
-      description: A Heating Analytics sensor belonging to the instance you want to reset. Leave empty to target the first available instance.
       selector:
         entity:
           integration: heating_analytics
     unit_entity_id:
-      name: Unit Sensor (optional)
-      description: The energy sensor to reset solar learning for. Leave empty to reset all units in the instance.
       selector:
         entity:
           domain: sensor
     replay_from_history:
-      name: Refit from History
-      description: >-
-        After resetting, replay the stored hourly log through the NLMS
-        learner so coefficients are refitted against the existing base
-        model. Use when the base has stabilised but solar coefficients
-        are known to be wrong (e.g. after changing screen config, or
-        when diagnose_solar shows large implied-vs-learned divergence).
-        Base, aux, and U-coefficient tables are NOT touched.
       default: false
       selector:
         boolean:
     days_back:
-      name: Days Back (optional)
-      description: Limit the NLMS replay to the most recent N days of logged data. Only applies when Refit from History is enabled. Leave empty to use all available history.
       selector:
         number:
           min: 1
@@ -345,38 +198,16 @@ reset_solar_learning:
           mode: box
 
 batch_fit_solar:
-  name: Batch-Fit Solar Coefficients
-  description: >-
-    Run a periodic batch least-squares fit on per-unit solar coefficients
-    over the modulating-regime hourly log.  Bridges the mild-weather
-    catch-22 where online learning (NLMS + inequality) produces zero net
-    signal because expected base demand is near zero — typically west-
-    facing rooms whose solar peak coincides with the daily temperature
-    maximum.  Each (unit, mode) regime is fit independently; saturated
-    and shutdown samples are excluded.  Result is damped against the
-    existing coefficient (factor 0.3) so a single noisy batch cannot
-    overshoot.
   fields:
     entity_id:
-      name: Instance
-      description: A Heating Analytics sensor belonging to the instance you want to target. Leave empty for the first available instance.
       selector:
         entity:
           integration: heating_analytics
     unit_entity_id:
-      name: Unit Sensor (optional)
-      description: Restrict the batch fit to a single energy sensor. Leave empty to fit all units in the instance.
       selector:
         entity:
           domain: sensor
     days_back:
-      name: Days of History
-      description: >-
-        Restrict the fit to the last N days of the hourly log.  Default 30.
-        Recommended after a major release: a 14- or 30-day window fits
-        against representative post-upgrade data instead of being pulled
-        toward old model behaviour by pre-upgrade entries.  Increase only
-        if you specifically want to absorb older data (e.g. cross-seasonal).
       default: 30
       selector:
         number:
@@ -384,60 +215,28 @@ batch_fit_solar:
           max: 730
           mode: box
     dry_run:
-      name: Dry Run (preview only)
-      description: >-
-        When enabled, run every gate and the LS solve but do NOT write the
-        coefficients back.  The response carries the would-be result per
-        (unit, regime) so you can preview before committing.  Useful for
-        sanity-checking an unfamiliar window before letting the fit drift
-        live state.
       default: false
       selector:
         boolean:
-    seed_live_window:
-      name: Seed live Tobit window from batch samples
-      description: >-
-        When enabled (and not in dry-run), populate the live Tobit
-        sliding window with the same samples used by this batch fit.
-        Use this after a classification change (e.g. shutdown-detection
-        gate fix) to migrate Tobit's live state without a 25-day cold-
-        start.  Without this flag, Tobit's existing window keeps its
-        old samples and continues writing from them; with this flag
-        the window is rebuilt from the batch fit's correctly-classified
-        samples and Tobit's next qualifying hour refines from there.
-        Defaults off — opt-in only.
-      default: false
-      selector:
-        boolean:
+    more_options:
+      collapsed: true
+      fields:
+        seed_live_window:
+          default: false
+          selector:
+            boolean:
 
 batch_fit_solar_4d:
-  name: Batch-Fit Solar Coefficients (4D Shadow, experimental)
-  description: >-
-    Experimental shadow path: run a periodic batch Tobit MLE fit on the
-    4D ``(S, E, W, diffuse)`` solar potential instead of the production
-    3D one.  Writes only to the 4D shadow coefficient store; no
-    production read-path consumer yet.  Use to evaluate whether the
-    diffuse-aware decomposition matches the live 3D coefficients on
-    your installation before the 4D path is wired into prediction.
-    Same gating, damping, and right-censoring semantics as the 3D
-    ``batch_fit_solar`` service.
   fields:
     entity_id:
-      name: Instance
-      description: A Heating Analytics sensor belonging to the instance you want to target. Leave empty for the first available instance.
       selector:
         entity:
           integration: heating_analytics
     unit_entity_id:
-      name: Unit Sensor (optional)
-      description: Restrict the batch fit to a single energy sensor. Leave empty to fit all units in the instance.
       selector:
         entity:
           domain: sensor
     days_back:
-      name: Days of History
-      description: >-
-        Restrict the fit to the last N days of the hourly log.  Default 30.
       default: 30
       selector:
         number:
@@ -445,143 +244,63 @@ batch_fit_solar_4d:
           max: 730
           mode: box
     dry_run:
-      name: Dry Run (preview only)
-      description: >-
-        When enabled, run every gate and the Tobit solve but do NOT write
-        the 4D coefficients back.  The response carries the would-be
-        result per (unit, regime).
-      default: false
-      selector:
-        boolean:
-    seed_live_window:
-      name: Seed live Tobit window from batch samples
-      description: >-
-        Accepted for parity with the 3D service.  Currently a no-op for
-        4D — the shadow path has no live Tobit sliding window yet.
       default: false
       selector:
         boolean:
 
 fit_solar_obstruction:
-  name: Fit Solar Obstruction (per-entity per-facade direct-beam gate)
-  description: >-
-    Suggest sun-elevation gates for terrain / overhang obstructions per
-    (unit, facade, side).  Two brute-force sweeps per facade — LOW
-    (terrain or neighbours blocking low sun) and HIGH (overhang
-    blocking high sun) — over the modulating-regime hourly log.  The
-    service runs three time-window passes (30 / 60 / 90 days by
-    default) and surfaces ``suggested_gates`` only when SSE
-    improvement, physical plausibility, and multi-window stability
-    all pass; nothing is written automatically.  Apply individual
-    suggestions via ``apply_obstruction_gate``, then run
-    ``batch_fit_solar_4d`` to refit coefficients on the gated
-    geometry.  Per-entity granularity because shading geometry
-    differs across windows owned by different units.
   fields:
     entity_id:
-      name: Instance
-      description: A Heating Analytics sensor belonging to the instance you want to target. Leave empty for the first available instance.
       selector:
         entity:
           integration: heating_analytics
     unit_entity_id:
-      name: Unit Sensor (optional)
-      description: >-
-        Restrict the fit to a single energy sensor.  Leave empty to fit
-        all solar-affected units in the instance.  Useful when one unit's
-        gates need re-fitting after a change (new screens, removed
-        obstruction) without disturbing the others.
       selector:
         entity:
           domain: sensor
-    days_back:
-      name: Days of History (optional, single-pass debug)
-      description: >-
-        Override the default three-window stability orchestration with
-        a single pass on the specified window.  When provided, no
-        stability gate is applied (single-window fits are surfaced as
-        suggestions if they pass SSE + plausibility).  Use for
-        debugging a specific window — production-style suggestions
-        require the multi-window default (leave empty).
-      selector:
-        number:
-          min: 1
-          max: 730
-          mode: box
-    include_cooling:
-      name: Include cooling-mode samples
-      description: >-
-        When enabled (default), cooling-mode hours contribute to the
-        fit alongside heating-mode hours — the geometric shadow is
-        mode-invariant.  Disable to run a heating-only fit; useful
-        diagnostic for isolating whether cooling contributions are
-        driving spurious gates on installs whose fit results disagree
-        with physical knowledge of the obstruction geometry.
-      default: true
-      selector:
-        boolean:
-    dry_run:
-      name: Dry Run (passthrough field — service never auto-writes)
-      description: >-
-        Cosmetic passthrough flag retained for backward compat.
-        ``fit_solar_obstruction`` is a suggestion service and never
-        writes to state regardless of this flag.  Use
-        ``apply_obstruction_gate`` (also has its own dry_run flag) to
-        commit accepted suggestions.
-      default: false
-      selector:
-        boolean:
+    more_options:
+      collapsed: true
+      fields:
+        days_back:
+          selector:
+            number:
+              min: 1
+              max: 730
+              mode: box
+        include_cooling:
+          default: true
+          selector:
+            boolean:
 
 apply_obstruction_gate:
-  name: Apply Obstruction Gate (write a single suggestion)
-  description: >-
-    Explicitly accept one obstruction-gate suggestion and write it to
-    state.  Intended workflow: run ``fit_solar_obstruction``, review
-    ``suggested_gates``, call this service once per accepted
-    suggestion.  Plausibility-range validation (LOW ∈ [2°, 20°],
-    HIGH ∈ [20°, 60°]) matches the auto-suggestion gate so
-    out-of-range values are rejected at the service boundary.  To
-    clear a previously-set gate, enable the ``clear`` toggle; the
-    ``value`` field is ignored when clearing.
   fields:
     entity_id:
-      name: Instance
-      description: A Heating Analytics sensor belonging to the instance you want to target. Leave empty for the first available instance.
       selector:
         entity:
           integration: heating_analytics
     unit_entity_id:
-      name: Unit Sensor
-      description: Energy sensor to write the gate on.
       required: true
       selector:
         entity:
           domain: sensor
     facade:
-      name: Facade
-      description: Which facade (S / E / W) the gate applies to.
       required: true
       selector:
         select:
           options:
-            - "s"
-            - "e"
-            - "w"
+            - s
+            - e
+            - w
+          translation_key: facade
     side:
-      name: Boundary side
-      description: LOW = terrain / neighbour blocks sun below this elevation; HIGH = overhang blocks sun above.
       required: true
       selector:
         select:
           options:
             - low
             - high
+          translation_key: side
     value:
-      name: Critical elevation (degrees)
-      description: >-
-        Sun elevation cutoff in degrees.  Must lie in the plausibility
-        range for the chosen side (LOW ∈ [2°, 20°], HIGH ∈ [20°, 60°]).
-        Leave empty and enable ``clear`` to reset the slot instead.
       selector:
         number:
           min: 0
@@ -589,85 +308,34 @@ apply_obstruction_gate:
           step: 0.5
           mode: box
     clear:
-      name: Clear gate (reset slot to "no gate")
-      description: >-
-        Enable to reset the chosen ``(facade, side)`` slot back to "no
-        gate".  HA's number-selector UI cannot send null, so this
-        toggle is the supported way to clear a previously-applied
-        gate from the form editor.  When enabled, the ``value`` field
-        is ignored.
       default: false
       selector:
         boolean:
     dry_run:
-      name: Dry Run (preview only)
-      description: When enabled, return the planned write without committing.
       default: false
       selector:
         boolean:
 
 apply_implied_coefficient:
-  name: Apply Implied Solar Coefficient
-  description: >-
-    Write diagnose_solar's implied LS-fit into the live solar coefficient
-    for one (unit, mode) regime.  Useful when an installation cannot
-    produce a usable coefficient via the online learners — typically
-    Track C / MPC-managed sensors which have no coherent dark-equivalent
-    baseline, so NLMS / inequality / batch_fit_solar all skip them and
-    they're stuck on default coefficients.
-
-    Per-direction stability guard: each direction (S, E, W) is evaluated
-    across the diagnose stability windows.  A direction with sign-flip
-    or a max/min spread above the threshold is skipped (current value
-    preserved); only stable directions are written.  ``force: true``
-    overrides the per-direction guard — use only after manually verifying
-    the implied is trustworthy.
   fields:
     entity_id:
-      name: Instance
-      description: A Heating Analytics sensor belonging to the instance you want to target. Leave empty for the first available instance.
       selector:
         entity:
           integration: heating_analytics
     unit_entity_id:
-      name: Unit Sensor
-      description: The energy sensor whose coefficient you want to apply. Required.
+      required: true
       selector:
         entity:
           domain: sensor
     mode:
-      name: Mode Regime
-      description: >-
-        Which regime to write to: ``heating`` (default) or ``cooling``.
-        Guest modes are excluded — guest hours are filtered out at the
-        sample collector, so applying to guest_heating / guest_cooling
-        would always return no_data.  OFF and DHW have no learnable
-        solar regime and are also excluded.
       default: heating
       selector:
         select:
           options:
             - heating
             - cooling
+          translation_key: mode
     days_back:
-      name: Days of History
-      description: >-
-        Restrict the implied LS fit to the last N days of the hourly
-        log.  Default 30, minimum 7.  Recommended after a retrain or
-        upgrade — a 14- or 30-day window fits against representative
-        current-state data instead of being pulled by older entries
-        that reflect a previous model state.  Compare ``days_back: 7``
-        vs ``days_back: 30`` (with ``dry_run: true`` both times) to
-        spot-check whether recent data agrees with the longer window;
-        large divergence indicates older data is dragging the fit and
-        the recent window should be trusted.
-
-        The 7-day floor is deliberate: stability windows split samples
-        chronologically into 3 chunks, and ``days_back < 7`` would
-        place all chunks within a single solar phase (e.g. one sunny
-        afternoon), letting within-phase noise pass as "stable".
-        Users who want a tighter window must set the coefficient
-        manually.
       default: 30
       selector:
         number:
@@ -675,70 +343,40 @@ apply_implied_coefficient:
           max: 730
           mode: box
     dry_run:
-      name: Dry Run (preview only)
-      description: >-
-        When enabled, run the analysis pass and return what *would* be
-        applied per direction without actually writing.  Inspect the
-        ``stability`` block in the response to see why directions were
-        skipped.  Useful for sanity-checking before committing.
       default: false
       selector:
         boolean:
-    force:
-      name: Force (override per-direction stability guard)
-      description: >-
-        When enabled, write every direction's implied value even when
-        the stability guard would normally skip it.  Use only when you
-        have manually verified the implied is the right answer for a
-        noisy direction (e.g. you know the house has no west-facing
-        windows so the noisy west signal can be safely set to zero or
-        whatever the implied says).
-      default: false
-      selector:
-        boolean:
-    dimension:
-      name: Dimension
-      description: >-
-        Which coefficient dict(s) to write.  ``both`` (default) writes
-        the live 3D coefficient AND the experimental 4D shadow
-        coefficient — recommended for most users.  ``3d`` writes only
-        the live 3D coefficient (pre-#969 behaviour).  ``4d`` writes
-        only the 4D shadow coefficient — useful for installations
-        running ``experimental_4d_primary=True`` that want to avoid a
-        redundant 3D write.  The 4D write is a no-op on the live
-        read-path unless the 4D-primary flag has been flipped.
-      default: both
-      selector:
-        select:
-          options:
-            - "3d"
-            - "4d"
-            - both
+    more_options:
+      collapsed: true
+      fields:
+        force:
+          default: false
+          selector:
+            boolean:
+        dimension:
+          default: both
+          selector:
+            select:
+              options:
+                - 3d
+                - 4d
+                - both
+              translation_key: dimension
 
 exit_cooldown:
-  name: Exit Auxiliary Cooldown
-  description: Manually force the system to exit the auxiliary cooldown/decay state. Use this if you want to resume normal model learning immediately after an auxiliary event, bypassing the thermal settling period.
   fields:
     entity_id:
-      name: Entity
-      description: A Heating Analytics sensor belonging to the instance you want to affect. Leave empty to target the first available instance.
       selector:
         entity:
           integration: heating_analytics
 
 get_forecast:
-  name: Get Forecast Data
-  description: Returns detailed hourly forecast data for the specified duration. Response variable contains a list of hourly objects.
   fields:
     entity_id:
-      name: Entity
-      description: The Heating Analytics sensor to target (optional, defaults to primary instance).
       selector:
         entity:
           integration: heating_analytics
     days:
-      name: Days
-      description: Number of days to forecast (1-14).
       default: 1
       selector:
         number:
@@ -746,125 +384,54 @@ get_forecast:
           max: 14
           mode: box
     isolate_sensor:
-      name: Isolate Sensor
-      description: >-
-        Energy sensor entity_id to isolate the forecast for. When set, each
-        hourly entry returns max(0, global − Σ other units) — the demand that
-        the target sensor must cover. Designed for MPC integrations that need
-        their unit's share only, not the building total.
       selector:
         entity:
           domain: sensor
     human_readable:
-      name: Human Readable
-      description: >-
-        Return a condensed, glanceable forecast instead of the full
-        MPC-shaped payload: a day-level summary, top contributors per hour
-        with friendly names (zero-consumption units dropped), solar split
-        into offset (heating reduction) and load (cooling addition), and the
-        weather source per hour. Leave off for MPC/automation consumers.
       default: false
       selector:
         boolean:
 
 calibrate_wind_thresholds:
-  name: Calibrate Wind Thresholds
-  description: Tests historical data to calculate the optimal wind thresholds (high wind and extreme wind) by reclassifying historical hours and comparing existing model expected consumption against actual consumption to minimize Mean Absolute Error (MAE). Returns recommended thresholds.
   fields:
     entity_id:
-      name: Entity
-      description: The Heating Analytics sensor to target (optional, defaults to primary instance).
       selector:
         entity:
           integration: heating_analytics
     days:
-      name: Days Back to Analyze
-      description: Number of days of historical data to evaluate (1-180).
       default: 60
       selector:
         number:
           min: 1
-          max: 180
+          max: 730
           mode: box
 
 calibrate_balance_point:
-  name: Calibrate Balance Point
-  description: >-
-    Fits the balance point from the last year of daily history instead of
-    relying on the configured value alone. Fits each day's heating energy
-    against its degree-hours as a change-point model (a flat floor above the
-    balance point, a rising arm below it). Sunshine - today's and heat stored
-    from yesterday's - lowers the day's balance point, and a heat pump's
-    efficiency rising with outdoor temperature bends the arm; both are
-    fitted, so the result is the balance point of a day without sun. Days
-    with auxiliary heat, guest mode, many windy hours, missing hours or no
-    per-unit energy breakdown (imported history) are left out. Suggests a new value only when
-    fits on alternating weeks agree, the result does not depend on the
-    assumed heat pump curve, no part of the sun or heat pump model is at
-    its limit, the model fits most days, the configured value lies outside the fit's
-    uncertainty interval and the change is at least 1 °C. The report shows
-    the balance point for each assumed curve. Suggestion
-    only - nothing is written. To apply, change the balance point in the
-    integration's reconfigure flow. retrain_from_history can then bring what
-    the model has already learned in line with it at once.
   fields:
     entity_id:
-      name: Entity
-      description: The Heating Analytics sensor to target (optional, defaults to primary instance).
       selector:
         entity:
           integration: heating_analytics
 
 classify_heat_sources:
-  name: Classify Heat Sources
-  description: >-
-    Works out from each unit's own history what kind of heat source it is,
-    and stores the result. This also runs by itself after midnight once a
-    week. A unit that has used real energy both for heating on cold days and
-    for cooling on warm days is a reversible heat pump. Otherwise the shape of
-    its heating energy against the cold decides: efficiency that rises with
-    the outdoor temperature (an air-source heat pump) or efficiency that does
-    not change (direct electric heating, or a ground-source heat pump - the
-    energy data cannot tell those two apart). A unit gets a type only when
-    the evidence is clear, including without its coldest days; otherwise it
-    stays unknown. A type is replaced only when the other type is found twice
-    in a row. The response shows each unit's evidence. A type you set, in the
-    integration's configuration or with set_heat_source_type, always wins.
   fields:
     entity_id:
-      name: Entity
-      description: The Heating Analytics sensor to target (optional, defaults to primary instance).
       selector:
         entity:
           integration: heating_analytics
 
 set_heat_source_type:
-  name: Set Heat Source Type
-  description: >-
-    Sets what kind of heat source a unit is, overriding the type worked out
-    from its history. Choose auto to go back to the worked-out type. The same
-    setting is in the integration's configuration (the four heat-source
-    lists); this action changes it there too. The type is shown on the unit's
-    Mode entity.
   fields:
     entity_id:
-      name: Instance
-      description: A Heating Analytics sensor belonging to the instance you want to target. Leave empty for the first available instance.
       selector:
         entity:
           integration: heating_analytics
     unit_entity_id:
-      name: Unit Sensor
-      description: The unit's energy sensor. Must be one of the integration's configured energy sensors.
       required: true
       selector:
         entity:
           domain: sensor
     heat_source_type:
-      name: Heat Source Type
-      description: >-
-        The device. auto clears your type and goes back to the one worked out
-        from the unit's history.
       required: true
       selector:
         select:
@@ -874,29 +441,55 @@ set_heat_source_type:
             - ground_source
             - air_to_water
             - air_to_air
+          translation_key: heat_source_type
 
-calibrate_unit_thresholds:
-  name: Calibrate Per-Unit Min-Base Thresholds
-  description: >-
-    Recomputes each sensor's solar-learning noise-floor threshold from
-    dark-hour (solar_factor < 0.05) heating-mode actuals.  Replaces
-    the global 0.15 kWh fallback with a per-unit p10 value, allowing small
-    loads and low-min-modulation heat pumps to participate in NLMS,
-    inequality, and shutdown-detection gates at their own calibrated
-    noise floor.  Safety guards:  requires 14+ days of log data and 20+
-    dark-hour samples per unit, clamps to [0.03, 0.30] kWh, limits change
-    to ±50 % per run.  Runs automatically at every startup — this service
-    is for on-demand recalibration.
+mark_invalid_period:
   fields:
     entity_id:
-      name: Entity
-      description: The Heating Analytics sensor to target (optional, defaults to primary instance).
+      selector:
+        entity:
+          integration: heating_analytics
+    unit_entity_id:
+      required: true
+      selector:
+        entity:
+          domain: sensor
+    start:
+      required: true
+      selector:
+        datetime:
+    end:
+      selector:
+        datetime:
+    note:
+      selector:
+        text:
+
+remove_invalid_period:
+  fields:
+    entity_id:
+      selector:
+        entity:
+          integration: heating_analytics
+    unit_entity_id:
+      required: true
+      selector:
+        entity:
+          domain: sensor
+    start:
+      selector:
+        datetime:
+    end:
+      selector:
+        datetime:
+
+calibrate_unit_thresholds:
+  fields:
+    entity_id:
       selector:
         entity:
           integration: heating_analytics
     days:
-      name: Days Back to Analyze
-      description: Number of days of historical dark-hour data to evaluate (7-180).
       default: 30
       selector:
         number:
@@ -905,92 +498,59 @@ calibrate_unit_thresholds:
           mode: box
 
 calibrate_inertia:
-  name: Calibrate Thermal Inertia
-  description: "Tests historical data to find the ideal thermal inertia (tau, 1-24h) for your house. Primary result uses a causal exponential decay kernel (matching the coordinator's RC-circuit model) — set your config-flow slider to recommended_tau. Gaussian sweep is included as a comparison. live_axis_comparison shows, at your configured tau, how well the inertia temperature used by learning up to 1.3.15 (only the newest tau - 1 hours) and the current one (the whole kernel) explain your consumption, and how many hours change temperature bucket. Returns results as a response."
   fields:
     entity_id:
-      name: Entity
-      description: The Heating Analytics sensor to target (optional, defaults to primary instance).
       selector:
         entity:
           integration: heating_analytics
     days:
-      name: Days Back to Analyze
-      description: Number of days of historical data to evaluate (1-90).
       default: 30
       selector:
         number:
           min: 1
-          max: 90
+          max: 730
           mode: box
-    centered_energy_average:
-      name: Centered Energy Average
-      description: Smoothes the hourly energy consumption using a 3-hour centered moving average before calculating correlation. This helps reduce noise from heat pump defrost cycles or partial hour delays.
-      default: false
-      selector:
-        boolean:
-    test_asymmetric:
-      name: Test Asymmetric Inertia
-      description: Also evaluates an asymmetric inertia model that uses a slow profile (4h) when outdoor temperature is falling (heat shedding) and a fast profile (2h) when rising (heat gaining). Returns comparative R² and RMSE alongside the standard symmetric results.
-      default: false
-      selector:
-        boolean:
-    test_delta_t_scaling:
-      name: "Test ΔT-dependent Inertia Scaling"
-      description: "Tests whether optimal thermal inertia grows with the temperature differential (balance_point − outdoor_temp). Bins pure hours into 5°C ΔT buckets and finds the best exponential τ per bin (window=min(5τ, 168)). Results carry best_tau instead of best_hours. A monotonic trend (low ΔT → short τ, high ΔT → long τ) supports using a ΔT-scaled inertia model."
-      default: false
-      selector:
-        boolean:
-    test_exponential_kernel:
-      name: Extended Tau Sweep (1–72h)
-      description: "Runs an extended exponential sweep beyond the standard 1-24h range, covering τ = 1, 2, 3, 4, 6, 8, 12, 18, 24, 36, 48, 72 hours. Useful for exploring whether a very large time constant improves fit for heavy-mass buildings. Results are returned under extended_tau_sweep."
-      default: false
-      selector:
-        boolean:
+    more_options:
+      collapsed: true
+      fields:
+        centered_energy_average:
+          default: false
+          selector:
+            boolean:
+        test_asymmetric:
+          default: false
+          selector:
+            boolean:
+        test_delta_t_scaling:
+          default: false
+          selector:
+            boolean:
+        test_exponential_kernel:
+          default: false
+          selector:
+            boolean:
 
 diagnose_model:
-  name: Diagnose Model
-  description: >-
-    Analyzes the learned correlation model and hourly history for data quality
-    issues. Reports monotonicity violations, bucket population, mode
-    contamination, solar correlation, and per-day Track B/C diagnostics.
-    Returns a diagnostic dict — inspect in Developer Tools → Services.
   fields:
     entity_id:
-      name: Instance
-      description: A Heating Analytics sensor belonging to the instance to diagnose. Leave empty to target the first available instance.
       selector:
         entity:
           integration: heating_analytics
     days:
-      name: Days Back to Analyze
-      description: Number of days of hourly log history to include in the analysis (1-365).
       default: 30
       selector:
         number:
           min: 1
-          max: 365
+          max: 730
           mode: box
 
 diagnose_solar:
-  name: Diagnose Solar Model
-  description: >-
-    Analyzes per-unit solar coefficient health and global solar model quality.
-    Reports implied coefficients, convergence stability, battery decay health,
-    screen correction impact, temporal bias, and saturation frequency.
-    Includes battery decay calibration sweep — set apply_battery_decay to
-    automatically apply the recommended decay rate.
-    Returns a diagnostic dict — inspect in Developer Tools → Services.
   fields:
     entity_id:
-      name: Instance
-      description: A Heating Analytics sensor belonging to the instance to diagnose. Leave empty to target the first available instance.
       selector:
         entity:
           integration: heating_analytics
     days:
-      name: Days Back to Analyze
-      description: Number of days of hourly log history to include in the analysis (1-365).
       default: 30
       selector:
         number:
@@ -998,84 +558,32 @@ diagnose_solar:
           max: 365
           mode: box
     apply_battery_decay:
-      name: Apply Recommended Battery Decay
-      description: >-
-        When enabled, applies the recommended battery decay rate from the
-        calibration sweep. The value is persisted and takes effect
-        immediately. Use diagnose_solar without this flag first to review the
-        recommendation.
-        Nothing is written when the sweep declined to make a recommendation —
-        for example when its two time windows disagree, when the best value
-        sits at the edge of the searched range, or when the improvement is
-        indistinguishable from noise. The reason is reported as
-        apply_skipped_reason.
       default: false
       selector:
         boolean:
 
 set_experimental_tobit_live_learner:
-  name: Set Tobit Live Learner Flag
-  description: >-
-    Toggle the master flag for the Tobit live coefficient learner.
-    Default is enabled on 1.3.5+ — pass enabled=false to opt out
-    and revert to NLMS-only learning across all entities.  The
-    disable persists across restarts.  Setting this true requires
-    confirm=true to acknowledge the model change.  When enabled,
-    an automatic plausibility-gate decides per entity whether Tobit
-    writes the live coefficient — see set_tobit_live_entities for
-    optional scope-restriction.
   fields:
     entity_id:
-      name: Instance
-      description: A Heating Analytics sensor belonging to the instance you want to target. Leave empty for the first available instance.
       selector:
         entity:
           integration: heating_analytics
     enabled:
-      name: Enabled
-      description: True to enable the Tobit live-learner master flag, false to disable.
       required: true
       selector:
         boolean:
     confirm:
-      name: Confirm Activation
-      description: >-
-        Required when enabled=true.  Pass true to acknowledge that
-        the Tobit learner replaces NLMS as the primary writer for
-        plausibility-passing entities.
       default: false
       selector:
         boolean:
 
 set_tobit_live_entities:
-  name: Set Tobit Live Scope
-  description: >-
-    Optional scope-override for the Tobit live code path.  Default
-    is auto-mode (empty list) — when the master flag is enabled,
-    every eligible entity is a candidate and the automatic
-    plausibility-gate decides per entity whether Tobit writes (noise
-    loads are blocked, legitimate VPs pass through).  Pass a
-    non-empty list to scope-restrict Tobit to ONLY those entities;
-    entities outside the list keep using NLMS regardless of the
-    plausibility-gate.  The plausibility-gate still applies within
-    the scope — explicitly allow-listing an entity does not bypass
-    the noise-load filter.
   fields:
     entity_id:
-      name: Instance
-      description: A Heating Analytics sensor belonging to the instance you want to target. Leave empty for the first available instance.
       selector:
         entity:
           integration: heating_analytics
     entities:
-      name: Scope-restrict to these Energy Sensors
-      description: >-
-        Optional.  Empty list = auto-mode (every eligible entity
-        candidates Tobit, plausibility-gate decides).  Non-empty
-        list = scope-restrict to listed entities only; others stay
-        on NLMS.  The plausibility-gate still applies — auto-mode
-        already filters noise loads, so most installs do not need
-        an explicit scope.
       required: true
       selector:
         entity:
@@ -1083,27 +591,12 @@ set_tobit_live_entities:
           multiple: true
 
 reset_tobit_live_state:
-  name: Reset Tobit Live State
-  description: >-
-    Clear the running sufficient-statistic for one or all entities.
-    Without unit_entity_id: clears state for every entity.  With
-    unit_entity_id: clears state for that single entity only.
-    Coefficient values in solar_coefficients_per_unit are NOT touched;
-    use reset_solar_learning for that.  After this call the live
-    learner enters cold-start (NLMS-fallback covers until n_eff
-    rebuilds).
   fields:
     entity_id:
-      name: Instance
-      description: A Heating Analytics sensor belonging to the instance you want to target. Leave empty for the first available instance.
       selector:
         entity:
           integration: heating_analytics
     unit_entity_id:
-      name: Unit Sensor
-      description: >-
-        Optional energy sensor to reset.  Leave empty to clear state
-        for all entities.
       selector:
         entity:
           domain: sensor

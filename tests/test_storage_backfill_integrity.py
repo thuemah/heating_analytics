@@ -2,6 +2,7 @@
 import pytest
 from unittest.mock import MagicMock, patch
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from custom_components.heating_analytics.coordinator import HeatingDataCoordinator
 
 @pytest.fixture
@@ -223,3 +224,46 @@ def test_backfill_aggregates_duplicate_hours(mock_coordinator_backfill):
 
     # Temp should be average of A+B (10+12)/2 = 11
     assert vectors["temp"][2] == 11.0
+
+
+def _summer_day(day: str, hours) -> list[dict]:
+    return [
+        {
+            "timestamp": f"{day}T{h:02d}:00:00+02:00", "hour": h, "actual_kwh": 0.1,
+            "temp": float(h), "tdd": 0.1, "unit_breakdown": {"sensor.heater_1": 0.1},
+        }
+        for h in hours
+    ]
+
+
+def test_day_cut_by_the_trim_keeps_its_summary(mock_coordinator_backfill):
+    """Little consumption: the missing hours are within the energy margin."""
+    coordinator = mock_coordinator_backfill
+    day = "2023-07-10"
+    coordinator._hourly_log = _summer_day(day, range(24))
+    coordinator._daily_history = {}
+    assert coordinator._backfill_daily_from_hourly() == 1
+    whole = {**coordinator._daily_history[day]}
+    assert whole["kwh"] == pytest.approx(2.4)
+
+    for first_hour in (1, 5, 9):
+        coordinator._hourly_log = _summer_day(day, range(first_hour, 24))
+        assert coordinator._backfill_daily_from_hourly() == 0
+        assert coordinator._daily_history[day] == whole
+
+
+def test_repeated_hour_does_not_make_a_whole_day_look_cut(mock_coordinator_backfill):
+    """25 hours in 24 slots: complete, so it is still enriched."""
+    coordinator = mock_coordinator_backfill
+    day = "2023-10-29"
+    log = _summer_day(day, range(24))
+    log.insert(3, {**log[2], "timestamp": f"{day}T02:00:00+01:00"})
+    coordinator._hourly_log = log
+    coordinator._daily_history = {}
+    assert coordinator._backfill_daily_from_hourly() == 1
+    coordinator._daily_history[day].pop("unit_breakdown")
+    assert coordinator._backfill_daily_from_hourly() == 1
+    assert coordinator._daily_history[day]["unit_breakdown"]
+    del log[0]
+    with patch("homeassistant.util.dt.DEFAULT_TIME_ZONE", ZoneInfo("Europe/Oslo"), create=True):
+        assert coordinator._backfill_daily_from_hourly() == 0

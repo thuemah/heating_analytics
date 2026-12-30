@@ -6,22 +6,16 @@ on the coordinator so the external API is unchanged.
 """
 from __future__ import annotations
 
-import asyncio
 import copy
 import logging
 import math
-from datetime import date, datetime, timedelta
+from datetime import timedelta
 
 from homeassistant.util import dt as dt_util
 
 from .const import (
     DEFAULT_DAILY_LEARNING_RATE,
-    MODE_COOLING,
-    MODE_DHW,
-    MODE_GUEST_COOLING,
-    MODE_GUEST_HEATING,
     MODE_HEATING,
-    MODE_OFF,
     MODES_EXCLUDED_FROM_GLOBAL_LEARNING,
     RETRAIN_DRY_RUN_PREDICTION_DAYS,
     SNR_WEIGHT_FLOOR,
@@ -29,12 +23,14 @@ from .const import (
 )
 from .daily_processor import (
     DailyProcessor,
+    day_learning_invalid,
+    hour_learning_paused,
     per_unit_replay_context,
     resmear_track_c_day,
 )
-from .helpers import finite_float, first_reported_instants, log_entry_instant
+from .helpers import INVALID_KEY, finite_float, first_reported_instants, log_entry_instant
 from .learning import compute_snr_weight, count_active_learnable_units
-from .observation import DirectMeter, WeightedSmear
+from .observation import WeightedSmear
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -371,22 +367,33 @@ class RetrainEngine:
         without writing or saving anything (see :meth:`_dry_run`).
         """
         coord = self.coordinator
-        # The one await before the replay, which is synchronous
-        # (:meth:`_replay`).  Returns without awaiting while Track B COP
-        # smearing is disabled.
+        # Fetched before the replay, which is synchronous (:meth:`_replay`).
+        # Returns without awaiting while Track B COP smearing is disabled.
         cop_params = None
         if experimental_cop_smear and coord.daily_learning_mode:
             cop_params = await coord._fetch_track_b_cop_params(cache=not dry_run)
 
-        entries = self._window_entries(days_back)
-        if dry_run:
-            return self._dry_run(entries, reset_first, experimental_cop_smear, cop_params)
+        def replay() -> tuple[dict, dict]:
+            entries = self._window_entries(days_back)
+            if dry_run:
+                replayed = self._dry_run(entries, reset_first, experimental_cop_smear, cop_params), {}
+            else:
+                if reset_first:
+                    _LOGGER.info("retrain_from_history: Model reset before retraining.")
+                replayed = self._replay(entries, reset_first, experimental_cop_smear, cop_params)
+            if marked := [e for e in entries if e.get(INVALID_KEY)]:
+                replayed[0]["marked_invalid"] = {
+                    "hours": len(marked),
+                    "hours_left_out_of_house_model": sum(
+                        hour_learning_paused(coord, e) for e in marked
+                    ),
+                }
+            return replayed
 
-        if reset_first:
-            _LOGGER.info("retrain_from_history: Model reset before retraining.")
-        result, cop_distributions = self._replay(
-            entries, reset_first, experimental_cop_smear, cop_params,
-        )
+        # Saved below, when the live log is back in place.
+        result, cop_distributions = await coord.async_on_full_log(replay, days_back)
+        if dry_run:
+            return result
         result["dry_run"] = False
         if result["status"] != "completed":
             return result
@@ -610,6 +617,7 @@ class RetrainEngine:
             fit = (
                 not entry.get("auxiliary_active", False)
                 and not _is_poisoned(entry, daily_mode=daily_mode)
+                and not hour_learning_paused(self.coordinator, entry)
             )
             groups = (
                 total,
@@ -736,8 +744,17 @@ class RetrainEngine:
                 learning_count_local = 0
                 days_skipped_mpc_local = 0  # #855 Option B
                 for date_str, day_entries in sorted(daily_batches.items()):
-                    if len(day_entries) < 22:
-                        _LOGGER.debug(f"retrain_from_history: Skipping {date_str} — {len(day_entries)}/24 hours")
+                    # As the live midnight: hours a significant sensor missed
+                    # do not count towards the 22 and are left out of per-hour
+                    # learning; the day's totals keep them.
+                    learn_entries = [
+                        e for e in day_entries if not hour_learning_paused(self.coordinator, e)
+                    ]
+                    if day_learning_invalid(self.coordinator, all_day_entries[date_str]):
+                        _LOGGER.debug("retrain_from_history: Skipping %s — readings marked as invalid", date_str)
+                        continue
+                    if len(learn_entries) < 22:
+                        _LOGGER.debug(f"retrain_from_history: Skipping {date_str} — {len(learn_entries)}/24 usable hours")
                         continue
 
                     # #855 Option B: on Track C installs, a day without
@@ -843,18 +860,18 @@ class RetrainEngine:
                             resmear_report["days_stored"] += 1
                         if "moved_share" in resmear_info:
                             moved_shares.append(resmear_info["moved_share"])
-                        self.coordinator._apply_strategies_to_global_model(day_entries, track_c_dist)
+                        self.coordinator._apply_strategies_to_global_model(learn_entries, track_c_dist)
                     else:
                         # Check for stored COP-smeared distribution, or generate
                         # on-the-fly if experimental_cop_smear is active (#793).
                         track_b_cop_dist = self.coordinator._daily_history.get(date_str, {}).get("track_b_cop_distribution")
                         if not track_b_cop_dist and experimental_cop_smear and cop_params is not None:
                             cop_dist = self.coordinator._track_b_cop_distribution(
-                                day_entries, q_adjusted, date_str, cop_params,
+                                learn_entries, q_adjusted, date_str, cop_params,
                             )
                             if cop_dist is not None:
                                 cop_smeared = self.coordinator._apply_strategies_to_global_model(
-                                    day_entries, cop_dist,
+                                    learn_entries, cop_dist,
                                 )
                                 cop_distributions[date_str] = cop_dist
                                 _LOGGER.info(f"retrain COP-smear (#793): {date_str} -> {cop_smeared} bucket updates")
@@ -862,7 +879,7 @@ class RetrainEngine:
                                 days_processed_local += 1
                                 continue
                         if track_b_cop_dist:
-                            self.coordinator._apply_strategies_to_global_model(day_entries, track_b_cop_dist)
+                            self.coordinator._apply_strategies_to_global_model(learn_entries, track_b_cop_dist)
                         else:
                             # Track B flattened daily bucket learning.
                             #
@@ -988,29 +1005,7 @@ class RetrainEngine:
 
         else:
             # Track A: per-hour replay.
-            #
-            # When reset_first=True we run a three-pass EM-lite to break the
-            # base ↔ solar circularity (#847 NLMS-replay fix):
-            #   Pass 1  base priming        — replay with solar_norm = 0 to
-            #                                 get shape without importing
-            #                                 prior solar contamination via
-            #                                 the stored delta
-            #   Pass 1b per-unit replay     — populate correlation_data_per_unit
-            #                                 so NLMS replay has unit-level
-            #                                 base reference
-            #   Pass 2  NLMS replay         — re-learn solar coefficients
-            #                                 from raw historical vectors
-            #                                 using the primed base
-            #   Pass 3  base refinement     — clear base, replay with
-            #                                 on-the-fly solar_norm computed
-            #                                 from the re-learned coefficients
-            #   Pass 3b per-unit replay     — final per-unit alignment
-            #
-            # When reset_first=False we keep the existing single-pass base
-            # replay (uses stored delta) and append an NLMS replay at the
-            # end so post-retrain solar coefficients are refined against
-            # whatever base the user currently has.
-            def _run_base_pass() -> tuple[int, int, list[dict]]:
+            def _run_base_pass() -> tuple[int, int]:
                 """Run the Track A base-replay pass over ``entries``.
 
                 The base EMA is driven by the per-hour SNR weight; the
@@ -1019,7 +1014,6 @@ class RetrainEngine:
                 on hours where aux and sun overlapped.
                 """
                 skipped_local = 0
-                processed_local: list[dict] = []
                 learning_count_local = 0
 
                 for entry in entries:
@@ -1069,7 +1063,7 @@ class RetrainEngine:
                         wind_bucket = entry.get("wind_bucket", "normal")
                     is_aux = entry.get("auxiliary_active", False)
 
-                    if _is_poisoned(entry):
+                    if _is_poisoned(entry) or hour_learning_paused(self.coordinator, entry):
                         skipped_local += 1
                         continue
 
@@ -1139,16 +1133,9 @@ class RetrainEngine:
                     )
                     if "skipped" not in status:
                         learning_count_local += 1
-                        processed_local.append(entry)
                     else:
                         skipped_local += 1
-                return learning_count_local, skipped_local, processed_local
-
-            solar_replay_updates = 0
-            solar_replay_diagnostics: dict = {}
-            skipped = 0
-            learning_count = 0
-            processed_entries: list[dict] = []
+                return learning_count_local, skipped_local
 
             # Single-pass Track A retrain + orthogonal NLMS replay.
             # Rationale: base learning uses the SNR-weighted per-hour rate;
@@ -1158,7 +1145,7 @@ class RetrainEngine:
             # inside ``learn_from_historical_import`` still consumes the
             # stored ``solar_normalization_delta`` to attribute aux
             # reductions correctly on hours where aux and sun overlap.
-            learning_count, skipped, processed_entries = _run_base_pass()
+            learning_count, skipped = _run_base_pass()
             # Per-unit models over every entry, not just the hours the
             # global pass learned: live per-unit learning also runs on
             # post-aux cooldown hours (units outside the aux scope), on
@@ -1234,16 +1221,10 @@ class RetrainEngine:
                 "diff_summary": {},
             }
 
-        if days_back is not None:
-            cutoff_str = (dt_util.now() - timedelta(days=days_back)).strftime("%Y-%m-%d")
-            entries = [
-                e for e in coord._hourly_log
-                if e.get("timestamp", "") >= cutoff_str
-            ]
-        else:
-            entries = list(coord._hourly_log)
-
-        if not entries:
+        diagnostic = await coord.async_on_full_log(
+            lambda: self._replay_unit(entity_id, reset_first, dry_run, days_back), days_back,
+        )
+        if diagnostic is None:
             return {
                 "status": "no_data",
                 "entries_processed": 0,
@@ -1251,32 +1232,6 @@ class RetrainEngine:
                 "dry_run": bool(dry_run),
                 "diff_summary": {},
             }
-
-        # Same inertia axis as live learning now (see retrain_from_history).
-        entries = coord._entries_on_current_axis(entries)
-
-        # ``reset_first`` is honoured inside ``replay_per_unit_models``
-        # regardless of dry_run mode — the function clears the target
-        # entity's slice on the deep-copies in dry-run and on live state
-        # otherwise.  Previously the pop ran ONLY on live state, which
-        # made dry-run + reset_first silently report nudge diffs.
-        if reset_first and not dry_run:
-            _LOGGER.info(
-                "retrain_unit_from_history: clearing per-unit base state for %s",
-                entity_id,
-            )
-
-        diagnostic = coord.learning.replay_per_unit_models(
-            day_entries=entries,
-            strategies=coord._unit_strategies,
-            model=coord.get_model_state(),
-            learning_rate=coord.learning_rate,
-            target_entity=entity_id,
-            dry_run=dry_run,
-            reset_first=reset_first,
-            replay_aux=False,
-            **per_unit_replay_context(coord),
-        ) or {}
 
         if not dry_run:
             await coord._async_save_data(force=True)
@@ -1308,3 +1263,35 @@ class RetrainEngine:
             },
         }
 
+    def _replay_unit(
+        self, entity_id: str, reset_first: bool, dry_run: bool, days_back: int | None
+    ) -> dict | None:
+        """The replay of :meth:`retrain_unit_from_history`; ``None`` without hours."""
+        coord = self.coordinator
+        # On the inertia axis live learning uses now (see retrain_from_history).
+        entries = self._window_entries(days_back)
+        if not entries:
+            return None
+
+        # ``reset_first`` is honoured inside ``replay_per_unit_models``
+        # regardless of dry_run mode — the function clears the target
+        # entity's slice on the deep-copies in dry-run and on live state
+        # otherwise.  Previously the pop ran ONLY on live state, which
+        # made dry-run + reset_first silently report nudge diffs.
+        if reset_first and not dry_run:
+            _LOGGER.info(
+                "retrain_unit_from_history: clearing per-unit base state for %s",
+                entity_id,
+            )
+
+        return coord.learning.replay_per_unit_models(
+            day_entries=entries,
+            strategies=coord._unit_strategies,
+            model=coord.get_model_state(),
+            learning_rate=coord.learning_rate,
+            target_entity=entity_id,
+            dry_run=dry_run,
+            reset_first=reset_first,
+            replay_aux=False,
+            **per_unit_replay_context(coord),
+        ) or {}

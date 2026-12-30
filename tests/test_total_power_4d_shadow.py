@@ -21,6 +21,7 @@ import pytest
 from custom_components.heating_analytics.const import (
     ATTR_SOLAR_FACTOR,
     DOMAIN,
+    COOLING_WIND_BUCKET,
     MODE_HEATING,
     MODE_COOLING,
 )
@@ -345,9 +346,8 @@ def test_4d_shadow_mode_stratified_coeffs():
         is_aux_active=False,
         override_now=datetime(2025, 6, 15, 12, 0, 0, tzinfo=timezone.utc),
     )
-    # Force the cooling cold-start gate off — fresh coordinator has no
-    # cooling base bucket so _is_cooling_solar_cold_start returns True.
-    coord.statistics._is_cooling_solar_cold_start = MagicMock(return_value=False)
+    # A cooling base bucket opens the cold-start gate.
+    coord._correlation_data_per_unit[ENTITY_A]["10"] = {COOLING_WIND_BUCKET: 2.0}
     coord.get_unit_mode = MagicMock(return_value=MODE_COOLING)
     r_cool = coord.statistics.calculate_total_power_4d(
         temp=10.0, effective_wind=0.0, solar_impact=0.0,
@@ -362,6 +362,42 @@ def test_4d_shadow_mode_stratified_coeffs():
         f"Mode-stratified coefficients should differ ~5x: "
         f"heat={raw_heat}, cool={raw_cool}"
     )
+
+
+@pytest.mark.parametrize("learned_3d", [False, True])
+@pytest.mark.parametrize(
+    "has_base, learned_4d, counts_sun",
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_4d_cooling_solar_follows_the_4d_coefficient(
+    learned_3d, has_base, learned_4d, counts_sun
+):
+    """The 3D learned flag must not hold back, or release, 4D cooling solar."""
+    coord = _build_coordinator()
+    _bind_prediction(coord, base_kwh=2.0, aux_kwh=0.0)
+    _bind_sun(coord, elev=45.0, az=180.0)
+    _bind_weather(coord, dni=600.0, dhi=100.0)
+    if has_base:
+        coord._correlation_data_per_unit[ENTITY_A]["25"] = {COOLING_WIND_BUCKET: 2.0}
+    coord._solar_coefficients_per_unit = {
+        ENTITY_A: {"cooling": {"s": 0.4, "e": 0.0, "w": 0.0, "learned": learned_3d}}
+    }
+    coord._solar_coefficients_4d_per_unit = {
+        ENTITY_A: {"cooling": {
+            "s": 0.001, "e": 0.0, "w": 0.0, "diffuse": 0.001, "learned": learned_4d,
+        }}
+    }
+
+    result = coord.statistics.calculate_total_power_4d(
+        temp=25.0, effective_wind=0.0, solar_impact=0.0, is_aux_active=False,
+        unit_modes={ENTITY_A: MODE_COOLING},
+        override_now=datetime(2025, 6, 15, 12, 0, 0, tzinfo=timezone.utc),
+    )
+
+    solar = result["unit_breakdown"][ENTITY_A]["raw_solar_kwh"]
+    assert (solar > 0.1) is counts_sun
+    # Sun adds to the cooling demand.
+    assert result["total_kwh"] == pytest.approx(2.0 + solar, abs=2e-3)
 
 
 def test_4d_shadow_dni_dhi_unresolvable_routes_to_3d():

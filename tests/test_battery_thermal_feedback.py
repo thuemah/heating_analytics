@@ -239,7 +239,6 @@ class TestStatisticsHeatingWastedField:
         coord.forecast = MagicMock()
         coord.solar = MagicMock()
         coord.solar.calculate_saturation.side_effect = sat_func
-        coord.solar.apply_correction.side_effect = lambda base, impact, val: base
         coord.solar.calculate_unit_solar_impact = MagicMock(return_value=1.0)
         coord.solar.calculate_unit_coefficient = MagicMock(
             return_value={"s": 1.0, "e": 0.0, "w": 0.0}
@@ -1134,7 +1133,6 @@ class TestCarryoverReleaseInPrediction:
         coord.solar.calculate_saturation.side_effect = (
             lambda net, pot, val: (0.0, 0.0, net)
         )
-        coord.solar.apply_correction.side_effect = lambda b, i, v: b
         coord.solar.calculate_unit_solar_impact = MagicMock(return_value=0.0)
         coord.solar.calculate_unit_coefficient = MagicMock(
             return_value={"s": 0.0, "e": 0.0, "w": 0.0}

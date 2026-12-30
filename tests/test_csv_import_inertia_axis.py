@@ -11,12 +11,20 @@ import pytest
 
 from custom_components.heating_analytics.helpers import inertia_temperatures
 from custom_components.heating_analytics.storage import StorageManager
-from tests.helpers import bind_inertia_axis
+from tests.helpers import bind_trim, bind_inertia_axis
 
 START = datetime(2023, 1, 1, 0, 0, tzinfo=timezone.utc)
 # A day at 0 °C, then a step to 10 °C: four hours after the step a flat
 # four-hour mean reads 10 °C, the tau = 12 kernel still reads far below it.
 TEMPS = [0.0] * 24 + [10.0] * 6
+
+
+@pytest.fixture(autouse=True)
+def _after_the_imported_hours():
+    """Only completed hours are imported, and the suite's clock stands at 2023-01-01 12:00."""
+    now = datetime(2023, 2, 1, tzinfo=timezone.utc)
+    with patch("custom_components.heating_analytics.storage.dt_util.now", return_value=now):
+        yield
 
 
 def _write_csv(tmp_path, temps, start=START):
@@ -32,7 +40,7 @@ def _setup(coordinator, *, daily: bool):
     bind_inertia_axis(coordinator, tau=12.0)
     coordinator.balance_point = 17.0
     coordinator.learning_rate = 0.1
-    coordinator._hourly_log_max_entries = 2160
+    bind_trim(coordinator)
     coordinator.solar_enabled = False
     coordinator.daily_learning_mode = daily
     coordinator._learned_u_coefficient = None

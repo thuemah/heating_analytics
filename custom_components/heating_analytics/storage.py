@@ -3,17 +3,22 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import heapq
 import json
 import logging
 import math
 import os
+import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import orjson
 
 from homeassistant.components import persistent_notification
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 from homeassistant.helpers.storage import Store
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from .const import (
     STORAGE_VERSION,
@@ -39,10 +44,18 @@ from .helpers import (
     inertia_temperatures,
     finite_float,
     hour_start_utc,
+    house_marked_invalid,
     infer_tdd_balance_point,
     log_entry_instant,
+    timestamp_instant,
     recorded_balance_points,
+    summary_hours,
+    update_day_summary,
     vector_slot_hours,
+)
+from .invalid_periods import periods_from, stamp_hours
+from .hourly_archive import (
+    ARCHIVE_FORMAT, ArchiveError, HourlyArchive, apply_edits, combine_hours, entry_month,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -128,6 +141,10 @@ def _migrate_pre_v3(
         for entity_id, value in solar_coeffs.items():
             if not isinstance(value, dict):
                 continue
+            if "heating" in value or "cooling" in value:
+                # Already v4 (restore runs the whole chain on every backup).
+                migrated_coeffs[entity_id] = value
+                continue
             if "s" in value or "e" in value:
                 migrated_coeffs[entity_id] = _sanitize_solar_coeff(value)
                 continue
@@ -152,6 +169,9 @@ def _migrate_pre_v3(
         for entity_id, value in solar_buffer.items():
             if isinstance(value, list):
                 samples = value
+            elif isinstance(value, dict) and ("heating" in value or "cooling" in value):
+                migrated_buffer[entity_id] = value
+                continue
             elif isinstance(value, dict):
                 samples = [s for bucket in value.values() if isinstance(bucket, list) for s in bucket]
             else:
@@ -543,6 +563,48 @@ def _heat_source_state_from(raw) -> dict:
     }
 
 
+# Saved, but left out of backups.  A save is loaded back into the state it
+# came from; a backup is restored at some other time, often days later, into
+# an installation that is in the middle of an hour of its own.  These fields
+# only mean something at the moment they were written, so restore keeps the
+# installation's current values instead.
+_NOT_IN_BACKUP = frozenset({
+    # The hour in progress and the meter readings it counts from.  Restored,
+    # they would be logged and learned as part of the current hour.
+    "accumulated_energy_hour", "accumulated_expected_energy_hour",
+    "accumulated_aux_impact_hour", "accumulated_orphaned_aux",
+    "accumulated_aux_breakdown", "hourly_delta_per_unit",
+    "hourly_expected_per_unit", "hourly_aggregates", "accumulation_start_time",
+    "last_energy_values", "last_minute_processed", "last_hour_processed",
+    "last_hour_start",
+    "current_model_rate", "current_unit_breakdown", "current_aux_impact_rate",
+    "current_calc_temp",
+    # Indoor temperature at the last midnight: the next midnight reads the
+    # difference as heat stored in one day.
+    "last_midnight_indoor_temp",
+    # The weather forecast and the plan made from it.  Fetched again.
+    "cached_daily_forecast", "cached_long_term_daily", "cached_forecast_date",
+    "reference_forecast", "primary_reference_forecast",
+    "secondary_reference_forecast", "live_forecast", "last_live_update",
+    "midnight_forecast_snapshot", "predicted_kwh", "forecast_today",
+    "temp_forecast_today", "tdd_daily_stable",
+    # Recalibrated from the hourly log at every start; never restored.
+    "per_unit_min_base_thresholds",
+})
+
+
+# The backup's key for the hourly archive (hourly_archive.py).  Not part of
+# the saved state: the archive has files of its own.
+_BACKUP_ARCHIVE = "hourly_archive"
+
+# What a weather-only CSV import can set on an hour that is already logged.
+_IMPORTED_WEATHER = (
+    'temp', 'tdd', 'bp_at_log_time', 'effective_wind',
+    'wind_bucket', 'solar_factor',
+    'dni', 'dhi',
+)
+
+
 class StorageManager:
     """Manages data persistence (JSON, CSV)."""
 
@@ -684,6 +746,20 @@ class StorageManager:
 
         return old_data
 
+    def _known_sensors(self, entity_ids: list) -> frozenset[str]:
+        """The ids that are configured sensors.
+
+        An id left from a sensor that is gone would keep the Tobit list from
+        being empty, and so keep every other unit out of it.
+        """
+        ids = {eid for eid in entity_ids if isinstance(eid, str)}
+        sensors = self.coordinator.energy_sensors
+        if not isinstance(sensors, list) or not sensors:
+            return frozenset(ids)
+        if unknown := ids.difference(sensors):
+            _LOGGER.info("Tobit live-learner: removed from its list, not configured: %s", sorted(unknown))
+        return frozenset(ids.intersection(sensors))
+
     def _cleanup_removed_sensors(self, target_dict: dict, log_context: str | None = None) -> None:
         """Removes entries for sensors that are no longer tracked."""
         if self.coordinator.energy_sensors:
@@ -694,40 +770,72 @@ class StorageManager:
                 for s in removed_sensors:
                     del target_dict[s]
 
-    async def async_load_data(self):
-        """Load data from storage."""
-        try:
-            data = await self._store.async_load()
-            if not data:
-                # One-time migration from the legacy shared storage key used before 1.2.5.
-                # Guard: only migrate if the stored daily_history contains at least one sensor
-                # that is also configured for this instance. A mismatch means the old file
-                # belongs to a different instance — start fresh instead of importing foreign data.
-                legacy_data = await self._legacy_store.async_load()
-                if legacy_data:
-                    # Use correlation_data_per_unit or observation_counts — both are keyed
-                    # by entity_id — to determine if this legacy file belongs to this instance.
-                    stored_sensors = (
-                        set(legacy_data.get("correlation_data_per_unit", {}).keys())
-                        or set(legacy_data.get("observation_counts", {}).keys())
+    def _keep_store_copy(self) -> str:
+        """Copy the storage file to the config folder (executor); returns the path.
+
+        Not beside the file: ``restore_data`` refuses ``.storage``.  One a day,
+        and the first one stays: a later one can already lack data.
+        """
+        path = self.coordinator.hass.config.path(
+            f"heating_analytics_load_error_{dt_util.now():%Y-%m-%d}_"
+            f"{self.coordinator.entry.entry_id}.json"
+        )
+        if not os.path.exists(path):
+            tmp = f"{path}.tmp"
+            shutil.copy2(self._store.path, tmp)
+            os.replace(tmp, path)
+        return path
+
+    async def _async_read_store(self) -> dict | None:
+        """The stored state; ``None`` when there is none.  Raises when it cannot be read."""
+        data = await self._store.async_load()
+        if not data:
+            # One-time migration from the legacy shared storage key used before 1.2.5.
+            # Guard: only migrate if the stored daily_history contains at least one sensor
+            # that is also configured for this instance. A mismatch means the old file
+            # belongs to a different instance — start fresh instead of importing foreign data.
+            legacy_data = await self._legacy_store.async_load()
+            if legacy_data:
+                # Use correlation_data_per_unit or observation_counts — both are keyed
+                # by entity_id — to determine if this legacy file belongs to this instance.
+                stored_sensors = (
+                    set(legacy_data.get("correlation_data_per_unit", {}).keys())
+                    or set(legacy_data.get("observation_counts", {}).keys())
+                )
+                instance_sensors = set(self.coordinator.energy_sensors or [])
+                if not stored_sensors or stored_sensors & instance_sensors:
+                    _LOGGER.info(
+                        "Heating Analytics: migrating data from shared storage key to "
+                        "per-instance key for entry %s. This happens once.",
+                        self.coordinator.entry.entry_id,
                     )
-                    instance_sensors = set(self.coordinator.energy_sensors or [])
-                    if not stored_sensors or stored_sensors & instance_sensors:
-                        _LOGGER.info(
-                            "Heating Analytics: migrating data from shared storage key to "
-                            "per-instance key for entry %s. This happens once.",
-                            self.coordinator.entry.entry_id,
-                        )
-                        await self._store.async_save(legacy_data)
-                        data = legacy_data
-                    else:
-                        _LOGGER.info(
-                            "Heating Analytics: legacy storage belongs to a different instance "
-                            "(sensors %s not in %s) — starting fresh for entry %s.",
-                            instance_sensors,
-                            stored_sensors,
-                            self.coordinator.entry.entry_id,
-                        )
+                    await self._store.async_save(legacy_data)
+                    data = legacy_data
+                else:
+                    _LOGGER.info(
+                        "Heating Analytics: legacy storage belongs to a different instance "
+                        "(sensors %s not in %s) — starting fresh for entry %s.",
+                        instance_sensors,
+                        stored_sensors,
+                        self.coordinator.entry.entry_id,
+                    )
+        return data
+
+    async def async_load_data(self):
+        """Load data from storage.
+
+        Raises :class:`UpdateFailed` when the stored state cannot be read, or
+        is only partly usable and cannot be copied.  Setup then stops and Home
+        Assistant tries again.  Going on would start empty, and the next save
+        would replace all history with nothing.
+        """
+        try:
+            data = await self._async_read_store()
+        except Exception as err:  # noqa: BLE001 — whatever it was, the file must not be overwritten
+            raise UpdateFailed(
+                f"the stored data could not be read, and nothing is changed: {err!r}"
+            ) from err
+        try:
             if not data:
                 _LOGGER.warning("No data loaded from storage. Starting with fresh state.")
                 # Notify user if storage was corrupt (HA moves to .corrupt file)
@@ -869,9 +977,7 @@ class StorageManager:
             )
             loaded_allow_list = data.get("tobit_live_entities", [])
             if isinstance(loaded_allow_list, list):
-                self.coordinator._tobit_live_entities = frozenset(
-                    s for s in loaded_allow_list if isinstance(s, str)
-                )
+                self.coordinator._tobit_live_entities = self._known_sensors(loaded_allow_list)
             else:
                 self.coordinator._tobit_live_entities = frozenset()
 
@@ -1105,6 +1211,11 @@ class StorageManager:
                 self.coordinator._hourly_log = loaded_hourly_log
             else:
                 _LOGGER.warning("Loaded hourly_log is not a list.")
+
+            # The user's marks for wrong meter readings, and what follows
+            # from them on the hours and days above.
+            self.coordinator._invalid_periods = periods_from(data.get("invalid_periods"))
+            self.coordinator.refresh_invalid_periods()
 
             # Load hourly persistence (with hour validation)
             current_time = dt_util.now()
@@ -1417,16 +1528,25 @@ class StorageManager:
 
         except Exception as e:  # noqa: BLE001 — top-level storage load boundary; surfaces via persistent_notification
             _LOGGER.error(f"Error loading data: {e}", exc_info=True)
-            # Notify user of unexpected load errors
+            # Part of the state is missing now, and the next save writes what
+            # there is.  Keep the file as it was first.
+            try:
+                copy = await self.coordinator.hass.async_add_executor_job(self._keep_store_copy)
+            except OSError as err:
+                raise UpdateFailed(
+                    f"the stored data is only partly usable ({e!r}) and could not be copied: {err}"
+                ) from e
             persistent_notification.async_create(
                 self.coordinator.hass,
                 title="Heating Analytics: Data Load Error",
                 message=(
-                    f"Failed to load stored data due to an unexpected error:\n\n"
-                    f"```\n{str(e)}\n```\n\n"
-                    f"**Heating Analytics will start with a fresh state.**\n\n"
-                    f"Check the Home Assistant logs for details. "
-                    f"If you have a backup, use the `heating_analytics.restore_data` service to restore."
+                    f"Part of the stored data could not be used:\n\n"
+                    f"```\n{e!r}\n```\n\n"
+                    f"**Heating Analytics runs without that part.** The stored data as it "
+                    f"was is kept in:\n\n`{copy}`\n\n"
+                    f"To go back, use the `heating_analytics.restore_data` service with a "
+                    f"backup, or with this file once it is repaired. "
+                    f"The Home Assistant log has the details."
                 ),
                 notification_id="heating_analytics_load_error"
             )
@@ -1453,6 +1573,131 @@ class StorageManager:
             minified.append(new_item)
         return minified
 
+    def _build_payload(self) -> dict:
+        """The full persisted state, shared by save and backup.
+
+        A new field goes here once.  Backups take it too, so either restore
+        it in ``async_restore_data`` or name it in ``_NOT_IN_BACKUP``.
+        """
+        return {
+            "correlation_data": self.coordinator._correlation_data,
+            "correlation_data_per_unit": self.coordinator._correlation_data_per_unit,
+            "learning_buffer_per_unit": self.coordinator._learning_buffer_per_unit,
+            "observation_counts": self.coordinator._observation_counts,
+            # One entry per day (~200 bytes each).  Even 10 years is only
+            # ~730 KB — negligible on any hardware.  No pruning; this gives
+            # compare_periods unlimited range (#820).
+            "daily_history": self.coordinator._daily_history,
+            "hourly_log": self.coordinator._hourly_log,
+            "accumulated_energy_today": self.coordinator._accumulated_energy_today,
+            "daily_aux_breakdown": self.coordinator._daily_aux_breakdown,
+            "daily_individual": self.coordinator._daily_individual,
+            "lifetime_individual": self.coordinator._lifetime_individual,
+            "accumulated_energy_hour": self.coordinator._collector.energy_hour,
+            "accumulated_expected_energy_hour": self.coordinator._collector.expected_energy_hour,
+            "accumulated_aux_impact_hour": self.coordinator._collector.aux_impact_hour,
+            "accumulated_orphaned_aux": self.coordinator._collector.orphaned_aux,
+            "accumulated_aux_breakdown": self.coordinator._collector.aux_breakdown,
+            "hourly_delta_per_unit": self.coordinator._hourly_delta_per_unit,
+            "hourly_expected_per_unit": self.coordinator._hourly_expected_per_unit,
+            "last_minute_processed": self.coordinator._collector.last_minute_processed,
+            "last_hour_processed": self.coordinator._last_hour_processed,
+            # UTC start of the hour being accumulated; the hour
+            # number above cannot tell a repeated DST hour apart.
+            "last_hour_start": (
+                self.coordinator._last_hour_start.isoformat()
+                if self.coordinator._last_hour_start else None
+            ),
+            # Persist critical state for robust gap filling (resolves race condition)
+            "current_model_rate": self.coordinator.data.get("current_model_rate", 0.0),
+            "current_unit_breakdown": self.coordinator.data.get("current_unit_breakdown", {}),
+            "current_aux_impact_rate": self.coordinator.data.get("current_aux_impact_rate", 0.0),
+            "current_calc_temp": self.coordinator.data.get("current_calc_temp"),
+            "accumulation_start_time": self.coordinator._accumulation_start_time.isoformat() if self.coordinator._accumulation_start_time else None,
+            "hourly_aggregates": {
+                "hour_start": self.coordinator._collector.start_time.isoformat() if self.coordinator._collector.start_time else None,
+                "wind_sum": self.coordinator._collector.wind_sum,
+                "wind_values": self.coordinator._collector.wind_values,
+                "wind_dir_x_sum": self.coordinator._collector.wind_dir_x_sum,
+                "wind_dir_y_sum": self.coordinator._collector.wind_dir_y_sum,
+                "wind_dir_weight": self.coordinator._collector.wind_dir_weight,
+                "temp_sum": self.coordinator._collector.temp_sum,
+                "solar_sum": self.coordinator._collector.solar_sum,
+                "bucket_counts": self.coordinator._collector.bucket_counts,
+                "aux_count": self.coordinator._collector.aux_count,
+                "sample_count": self.coordinator._collector.sample_count,
+            },
+            "last_energy_values": self.coordinator._last_energy_values,
+            "last_save_date": dt_util.now().date().isoformat(),
+            "last_updated": dt_util.now().isoformat(),
+            "learned_u_coefficient": self.coordinator._learned_u_coefficient,
+            "last_midnight_indoor_temp": self.coordinator._last_midnight_indoor_temp,
+            "solar_battery_state": self.coordinator._solar_battery_state,
+            "solar_carryover_state": self.coordinator._solar_carryover_state,
+            "potential_battery_s": self.coordinator._potential_battery_s,
+            "potential_battery_e": self.coordinator._potential_battery_e,
+            "potential_battery_w": self.coordinator._potential_battery_w,
+            "battery_model": "ema",
+            "tdd_accumulated": self.coordinator.data.get(ATTR_TDD, 0.0),
+            "forecast_today": self.coordinator.data.get(ATTR_FORECAST_TODAY, 0.0),
+            "predicted_kwh": self.coordinator.data.get(ATTR_PREDICTED, 0.0),
+            "tdd_daily_stable": self.coordinator.data.get(ATTR_TDD_DAILY_STABLE, 0.0),
+            "temp_forecast_today": self.coordinator.data.get(ATTR_TEMP_FORECAST_TODAY),
+            "cached_daily_forecast": self._minify_forecast_data(self.coordinator.forecast._cached_long_term_hourly),
+            "cached_long_term_daily": self._minify_forecast_data(self.coordinator.forecast._cached_long_term_daily),
+            "cached_forecast_date": self.coordinator.forecast._cached_forecast_date,
+            "forecast_history": self.coordinator.forecast._forecast_history,
+            "week_plan_history": self.coordinator.forecast._week_plan_history,
+            "midnight_forecast_snapshot": self.coordinator.forecast._midnight_forecast_snapshot,
+            "reference_forecast": self._minify_forecast_data(self.coordinator.forecast._reference_forecast),
+            "primary_reference_forecast": self._minify_forecast_data(self.coordinator.forecast._primary_reference_forecast),
+            "secondary_reference_forecast": self._minify_forecast_data(self.coordinator.forecast._secondary_reference_forecast),
+            "live_forecast": self._minify_forecast_data(self.coordinator.forecast._live_forecast),
+            "last_live_update": self.coordinator.forecast._last_live_update.isoformat() if self.coordinator.forecast._last_live_update else None,
+            "last_hour_actual": self.coordinator.data.get(ATTR_LAST_HOUR_ACTUAL, 0.0),
+            "last_hour_expected": self.coordinator.data.get(ATTR_LAST_HOUR_EXPECTED, 0.0),
+            "last_hour_deviation": self.coordinator.data.get(ATTR_LAST_HOUR_DEVIATION, 0.0),
+            "last_hour_deviation_pct": self.coordinator.data.get(ATTR_LAST_HOUR_DEVIATION_PCT, 0.0),
+            "learning_enabled": self.coordinator.learning_enabled,
+            "auxiliary_heating_active": self.coordinator.auxiliary_heating_active,
+            "aux_cooldown_active": self.coordinator._aux_cooldown_active,
+            "aux_cooldown_start_time": self.coordinator._aux_cooldown_start_time.isoformat() if self.coordinator._aux_cooldown_start_time else None,
+            "learning_rate": self.coordinator.learning_rate,
+            "solar_correction_percent": self.coordinator.solar_correction_percent,
+            "aux_coefficients": self.coordinator._aux_coefficients,
+            "aux_coefficients_per_unit": self.coordinator._aux_coefficients_per_unit,
+            "learning_buffer_global": self.coordinator._learning_buffer_global,
+            "learning_buffer_aux_per_unit": self.coordinator._learning_buffer_aux_per_unit,
+            "solar_coefficients_per_unit": self.coordinator._solar_coefficients_per_unit,
+            "learning_buffer_solar_per_unit": self.coordinator._learning_buffer_solar_per_unit,
+            # Parallel 4D solar-coefficient state (#954, storage v6).
+            "_solar_coefficients_4d_per_unit": self.coordinator._solar_coefficients_4d_per_unit,
+            "_learning_buffer_solar_4d_per_unit": self.coordinator._learning_buffer_solar_4d_per_unit,
+            # Per-entity direct-beam obstruction state (#1009, storage v8).
+            "_critical_elev_per_facade_per_unit": self.coordinator._critical_elev_per_facade_per_unit,
+            "per_unit_min_base_thresholds": self.coordinator._per_unit_min_base_thresholds,
+            "unit_modes": self.coordinator._unit_modes,
+            "solar_optimizer_data": self.coordinator.solar_optimizer.get_data(),
+            "last_batch_fit_per_unit": self.coordinator._last_batch_fit_per_unit,
+            "heat_source": self.coordinator._heat_source_state,
+            "invalid_periods": self.coordinator._invalid_periods,
+            # Tobit live-learner state (#904 stage 3, storage v5).
+            # When the master flag is False these fields persist
+            # untouched — flag-off installs save the migrated v5
+            # defaults and load them back identically.
+            "tobit_sufficient_stats": self.coordinator._tobit_sufficient_stats,
+            "experimental_tobit_live_learner": self.coordinator._experimental_tobit_live_learner,
+            "tobit_live_entities": list(self.coordinator._tobit_live_entities),
+            # Default-on marker (#918, 1.3.5).  Persisted so the
+            # load-time flip happens exactly once per install,
+            # and so an explicit user-disable via
+            # set_experimental_tobit_live_learner survives
+            # restart.
+            "_tobit_default_applied": bool(
+                getattr(self.coordinator, "_tobit_default_applied", False)
+            ),
+        }
+
     async def async_save_data(self, force: bool = False):
         """Save data to storage with rate limiting."""
         async with self._save_lock:
@@ -1464,125 +1709,7 @@ class StorageManager:
                         _LOGGER.debug(f"Skipping save (rate limit): {elapsed:.1f}s < {self._save_debounce_seconds}s")
                         return
 
-                # Daily history: one entry per day (~200 bytes each).  Even 10 years
-                # is only ~730 KB — negligible on any hardware.  No pruning; this
-                # gives compare_periods unlimited range (#820).
-
-                data = {
-                    "correlation_data": self.coordinator._correlation_data,
-                    "correlation_data_per_unit": self.coordinator._correlation_data_per_unit,
-                    "learning_buffer_per_unit": self.coordinator._learning_buffer_per_unit,
-                    "observation_counts": self.coordinator._observation_counts,
-                    "daily_history": self.coordinator._daily_history,
-                    "hourly_log": self.coordinator._hourly_log,
-                    "accumulated_energy_today": self.coordinator._accumulated_energy_today,
-                    "daily_aux_breakdown": self.coordinator._daily_aux_breakdown,
-                    "daily_individual": self.coordinator._daily_individual,
-                    "lifetime_individual": self.coordinator._lifetime_individual,
-                    "accumulated_energy_hour": self.coordinator._collector.energy_hour,
-                    "accumulated_expected_energy_hour": self.coordinator._collector.expected_energy_hour,
-                    "accumulated_aux_impact_hour": self.coordinator._collector.aux_impact_hour,
-                    "accumulated_orphaned_aux": self.coordinator._collector.orphaned_aux,
-                    "accumulated_aux_breakdown": self.coordinator._collector.aux_breakdown,
-                    "hourly_delta_per_unit": self.coordinator._hourly_delta_per_unit,
-                    "hourly_expected_per_unit": self.coordinator._hourly_expected_per_unit,
-                    "last_minute_processed": self.coordinator._collector.last_minute_processed,
-                    "last_hour_processed": self.coordinator._last_hour_processed,
-                    # UTC start of the hour being accumulated; the hour
-                    # number above cannot tell a repeated DST hour apart.
-                    "last_hour_start": (
-                        self.coordinator._last_hour_start.isoformat()
-                        if self.coordinator._last_hour_start else None
-                    ),
-                    # Persist critical state for robust gap filling (resolves race condition)
-                    "current_model_rate": self.coordinator.data.get("current_model_rate", 0.0),
-                    "current_unit_breakdown": self.coordinator.data.get("current_unit_breakdown", {}),
-                    "current_aux_impact_rate": self.coordinator.data.get("current_aux_impact_rate", 0.0),
-                    "current_calc_temp": self.coordinator.data.get("current_calc_temp"),
-                    "accumulation_start_time": self.coordinator._accumulation_start_time.isoformat() if self.coordinator._accumulation_start_time else None,
-                    "hourly_aggregates": {
-                        "hour_start": self.coordinator._collector.start_time.isoformat() if self.coordinator._collector.start_time else None,
-                        "wind_sum": self.coordinator._collector.wind_sum,
-                        "wind_values": self.coordinator._collector.wind_values,
-                        "wind_dir_x_sum": self.coordinator._collector.wind_dir_x_sum,
-                        "wind_dir_y_sum": self.coordinator._collector.wind_dir_y_sum,
-                        "wind_dir_weight": self.coordinator._collector.wind_dir_weight,
-                        "temp_sum": self.coordinator._collector.temp_sum,
-                        "solar_sum": self.coordinator._collector.solar_sum,
-                        "bucket_counts": self.coordinator._collector.bucket_counts,
-                        "aux_count": self.coordinator._collector.aux_count,
-                        "sample_count": self.coordinator._collector.sample_count,
-                    },
-                    "last_energy_values": self.coordinator._last_energy_values,
-                    "last_save_date": dt_util.now().date().isoformat(),
-                    "last_updated": dt_util.now().isoformat(),
-                    "learned_u_coefficient": self.coordinator._learned_u_coefficient,
-                    "last_midnight_indoor_temp": self.coordinator._last_midnight_indoor_temp,
-                    "solar_battery_state": self.coordinator._solar_battery_state,
-                    "solar_carryover_state": self.coordinator._solar_carryover_state,
-                    "potential_battery_s": self.coordinator._potential_battery_s,
-                    "potential_battery_e": self.coordinator._potential_battery_e,
-                    "potential_battery_w": self.coordinator._potential_battery_w,
-                    "battery_model": "ema",
-                    "tdd_accumulated": self.coordinator.data.get(ATTR_TDD, 0.0),
-                    "forecast_today": self.coordinator.data.get(ATTR_FORECAST_TODAY, 0.0),
-                    "predicted_kwh": self.coordinator.data.get(ATTR_PREDICTED, 0.0),
-                    "tdd_daily_stable": self.coordinator.data.get(ATTR_TDD_DAILY_STABLE, 0.0),
-                    "temp_forecast_today": self.coordinator.data.get(ATTR_TEMP_FORECAST_TODAY),
-                    "cached_daily_forecast": self._minify_forecast_data(self.coordinator.forecast._cached_long_term_hourly),
-                    "cached_long_term_daily": self._minify_forecast_data(self.coordinator.forecast._cached_long_term_daily),
-                    "cached_forecast_date": self.coordinator.forecast._cached_forecast_date,
-                    "forecast_history": self.coordinator.forecast._forecast_history,
-                    "week_plan_history": self.coordinator.forecast._week_plan_history,
-                    "midnight_forecast_snapshot": self.coordinator.forecast._midnight_forecast_snapshot,
-                    "reference_forecast": self._minify_forecast_data(self.coordinator.forecast._reference_forecast),
-                    "primary_reference_forecast": self._minify_forecast_data(self.coordinator.forecast._primary_reference_forecast),
-                    "secondary_reference_forecast": self._minify_forecast_data(self.coordinator.forecast._secondary_reference_forecast),
-                    "live_forecast": self._minify_forecast_data(self.coordinator.forecast._live_forecast),
-                    "last_live_update": self.coordinator.forecast._last_live_update.isoformat() if self.coordinator.forecast._last_live_update else None,
-                    "last_hour_actual": self.coordinator.data.get(ATTR_LAST_HOUR_ACTUAL, 0.0),
-                    "last_hour_expected": self.coordinator.data.get(ATTR_LAST_HOUR_EXPECTED, 0.0),
-                    "last_hour_deviation": self.coordinator.data.get(ATTR_LAST_HOUR_DEVIATION, 0.0),
-                    "last_hour_deviation_pct": self.coordinator.data.get(ATTR_LAST_HOUR_DEVIATION_PCT, 0.0),
-                    "learning_enabled": self.coordinator.learning_enabled,
-                    "auxiliary_heating_active": self.coordinator.auxiliary_heating_active,
-                    "aux_cooldown_active": self.coordinator._aux_cooldown_active,
-                    "aux_cooldown_start_time": self.coordinator._aux_cooldown_start_time.isoformat() if self.coordinator._aux_cooldown_start_time else None,
-                    "learning_rate": self.coordinator.learning_rate,
-                    "solar_correction_percent": self.coordinator.solar_correction_percent,
-                    "aux_coefficients": self.coordinator._aux_coefficients,
-                    "aux_coefficients_per_unit": self.coordinator._aux_coefficients_per_unit,
-                    "learning_buffer_global": self.coordinator._learning_buffer_global,
-                    "learning_buffer_aux_per_unit": self.coordinator._learning_buffer_aux_per_unit,
-                    "solar_coefficients_per_unit": self.coordinator._solar_coefficients_per_unit,
-                    "learning_buffer_solar_per_unit": self.coordinator._learning_buffer_solar_per_unit,
-                    # Parallel 4D solar-coefficient state (#954, storage v6).
-                    "_solar_coefficients_4d_per_unit": self.coordinator._solar_coefficients_4d_per_unit,
-                    "_learning_buffer_solar_4d_per_unit": self.coordinator._learning_buffer_solar_4d_per_unit,
-                    # Per-entity direct-beam obstruction state (#1009, storage v8).
-                    "_critical_elev_per_facade_per_unit": self.coordinator._critical_elev_per_facade_per_unit,
-                    "per_unit_min_base_thresholds": self.coordinator._per_unit_min_base_thresholds,
-                    "unit_modes": self.coordinator._unit_modes,
-                    "solar_optimizer_data": self.coordinator.solar_optimizer.get_data(),
-                    "last_batch_fit_per_unit": self.coordinator._last_batch_fit_per_unit,
-                    "heat_source": self.coordinator._heat_source_state,
-                    # Tobit live-learner state (#904 stage 3, storage v5).
-                    # When the master flag is False these fields persist
-                    # untouched — flag-off installs save the migrated v5
-                    # defaults and load them back identically.
-                    "tobit_sufficient_stats": self.coordinator._tobit_sufficient_stats,
-                    "experimental_tobit_live_learner": self.coordinator._experimental_tobit_live_learner,
-                    "tobit_live_entities": list(self.coordinator._tobit_live_entities),
-                    # Default-on marker (#918, 1.3.5).  Persisted so the
-                    # load-time flip happens exactly once per install,
-                    # and so an explicit user-disable via
-                    # set_experimental_tobit_live_learner survives
-                    # restart.
-                    "_tobit_default_applied": bool(
-                        getattr(self.coordinator, "_tobit_default_applied", False)
-                    ),
-                }
-                await self._store.async_save(data)
+                await self._store.async_save(self._build_payload())
                 self._last_save_time = now
                 _LOGGER.debug("Data saved successfully")
             except Exception as e:  # noqa: BLE001 — periodic save; crashing coordinator on transient disk error is worse than logging
@@ -1615,88 +1742,36 @@ class StorageManager:
         file_path = self._validate_external_path(file_path)
         _LOGGER.info(f"Starting full system backup to {file_path}")
 
-        data = {
-            "correlation_data": self.coordinator._correlation_data,
-            "correlation_data_per_unit": self.coordinator._correlation_data_per_unit,
-            "learning_buffer_per_unit": self.coordinator._learning_buffer_per_unit,
-            "observation_counts": self.coordinator._observation_counts,
-            "daily_history": self.coordinator._daily_history,
-            "hourly_log": self.coordinator._hourly_log,
-            "accumulated_energy_today": self.coordinator._accumulated_energy_today,
-            "daily_aux_breakdown": self.coordinator._daily_aux_breakdown,
-            "daily_individual": self.coordinator._daily_individual,
-            "lifetime_individual": self.coordinator._lifetime_individual,
-            "accumulated_energy_hour": self.coordinator._collector.energy_hour,
-            "accumulated_expected_energy_hour": self.coordinator._collector.expected_energy_hour,
-            "accumulated_aux_impact_hour": self.coordinator._collector.aux_impact_hour,
-            "accumulated_orphaned_aux": self.coordinator._collector.orphaned_aux,
-            "accumulated_aux_breakdown": self.coordinator._collector.aux_breakdown,
-            "hourly_delta_per_unit": self.coordinator._hourly_delta_per_unit,
-            "accumulation_start_time": self.coordinator._accumulation_start_time.isoformat() if self.coordinator._accumulation_start_time else None,
-            "last_energy_values": self.coordinator._last_energy_values,
-            "last_save_date": dt_util.now().date().isoformat(),
-            "last_updated": dt_util.now().isoformat(),
-            "tdd_accumulated": self.coordinator.data.get(ATTR_TDD, 0.0),
-            "forecast_today": self.coordinator.data.get(ATTR_FORECAST_TODAY, 0.0),
-            "tdd_daily_stable": self.coordinator.data.get(ATTR_TDD_DAILY_STABLE, 0.0),
-            "temp_forecast_today": self.coordinator.data.get(ATTR_TEMP_FORECAST_TODAY),
-            "cached_long_term_hourly": self.coordinator.forecast._cached_long_term_hourly,
-            "cached_long_term_daily": self.coordinator.forecast._cached_long_term_daily,
-            "cached_forecast_date": self.coordinator.forecast._cached_forecast_date,
-            "last_hour_actual": self.coordinator.data.get(ATTR_LAST_HOUR_ACTUAL, 0.0),
-            "last_hour_expected": self.coordinator.data.get(ATTR_LAST_HOUR_EXPECTED, 0.0),
-            "last_hour_deviation": self.coordinator.data.get(ATTR_LAST_HOUR_DEVIATION, 0.0),
-            "last_hour_deviation_pct": self.coordinator.data.get(ATTR_LAST_HOUR_DEVIATION_PCT, 0.0),
-            "learning_enabled": self.coordinator.learning_enabled,
-            "auxiliary_heating_active": self.coordinator.auxiliary_heating_active,
-            "aux_cooldown_active": self.coordinator._aux_cooldown_active,
-            "aux_cooldown_start_time": self.coordinator._aux_cooldown_start_time.isoformat() if self.coordinator._aux_cooldown_start_time else None,
-            "learning_rate": self.coordinator.learning_rate,
-            "solar_correction_percent": self.coordinator.solar_correction_percent,
-            "aux_coefficients": self.coordinator._aux_coefficients,
-            "aux_coefficients_per_unit": self.coordinator._aux_coefficients_per_unit,
-            "learning_buffer_per_unit": self.coordinator._learning_buffer_per_unit,
-            "learning_buffer_aux_per_unit": self.coordinator._learning_buffer_aux_per_unit,
-            "solar_coefficients_per_unit": self.coordinator._solar_coefficients_per_unit,
-            "learning_buffer_solar_per_unit": self.coordinator._learning_buffer_solar_per_unit,
-            # Parallel 4D solar-coefficient state (#954, storage v6).
-            "_solar_coefficients_4d_per_unit": self.coordinator._solar_coefficients_4d_per_unit,
-            "_learning_buffer_solar_4d_per_unit": self.coordinator._learning_buffer_solar_4d_per_unit,
-            # Per-entity direct-beam obstruction state (#1009, storage v8).
-            "_critical_elev_per_facade_per_unit": self.coordinator._critical_elev_per_facade_per_unit,
-            "per_unit_min_base_thresholds": self.coordinator._per_unit_min_base_thresholds,
-            "last_batch_fit_per_unit": self.coordinator._last_batch_fit_per_unit,
-            "heat_source": self.coordinator._heat_source_state,
-            "solar_battery_state": self.coordinator._solar_battery_state,
-            "solar_carryover_state": self.coordinator._solar_carryover_state,
-            "potential_battery_s": self.coordinator._potential_battery_s,
-            "potential_battery_e": self.coordinator._potential_battery_e,
-            "potential_battery_w": self.coordinator._potential_battery_w,
-            "battery_model": "ema",
-            # Tobit live-learner state (1.3.5+).  Including these
-            # in the backup ensures that user choices (explicit
-            # disable, scope-restriction list) and accumulated
-            # learner state (sufficient_stats sliding window)
-            # survive a backup → restore round-trip.  Without
-            # these fields a restore would silently fall back to
-            # default-on regardless of the user's stored intent.
-            "tobit_sufficient_stats": self.coordinator._tobit_sufficient_stats,
-            "experimental_tobit_live_learner": self.coordinator._experimental_tobit_live_learner,
-            "tobit_live_entities": list(self.coordinator._tobit_live_entities),
-            "_tobit_default_applied": bool(
-                getattr(self.coordinator, "_tobit_default_applied", True)
-            ),
-        }
-
         def _write_json():
             directory = os.path.dirname(file_path)
             if directory and not os.path.exists(directory):
                 os.makedirs(directory, exist_ok=True)
 
-            with open(file_path, mode='w', encoding='utf-8') as f:
-                json.dump(data, f, indent=2, default=str)
+            with open(file_path, mode='wb') as f:
+                f.write(content)
 
         try:
+            # Serialised here, not in the job: the payload refers to the live
+            # state, which the event loop goes on changing while the job runs.
+            # orjson is what Home Assistant's own Store saves the same state with.
+            def _serialise(extra: dict) -> bytes:
+                return orjson.dumps(
+                    {
+                        key: value for key, value in self._build_payload().items()
+                        if key not in _NOT_IN_BACKUP
+                    } | extra,
+                    option=orjson.OPT_INDENT_2 | orjson.OPT_NON_STR_KEYS,
+                    default=str,
+                )
+
+            if self.coordinator.hourly_archive_known is True:
+                # Locked, so no month moves from the log to the archive and
+                # no sensor is replaced between the copies of the two.
+                async with self.coordinator._archive.lock:
+                    archived = await self.coordinator._archive.async_backup()
+                    content = _serialise({_BACKUP_ARCHIVE: archived} if archived else {})
+            else:
+                content = _serialise({})
             await self.coordinator.hass.async_add_executor_job(_write_json)
             _LOGGER.info(f"Backup completed successfully to {file_path}")
         except Exception as e:  # noqa: BLE001 — service handler; re-raises after logging so HA surfaces the error
@@ -1718,8 +1793,14 @@ class StorageManager:
         try:
             data = await self.coordinator.hass.async_add_executor_job(_read_json)
 
+            if isinstance(data.get("data"), dict) and "version" in data:
+                data = data["data"]  # a copy of the storage file itself
+
             if "correlation_data" not in data and "daily_history" not in data:
                  raise ValueError("Invalid backup file: Missing critical keys.")
+
+            backup_archive = data.pop(_BACKUP_ARCHIVE, None)
+            archive_problem = None
 
             # Run schema migration on the backup file so pre-v3 snapshots
             # restore cleanly.  HA Store's migrate hook does not apply to
@@ -1739,7 +1820,15 @@ class StorageManager:
                 data, getattr(self.coordinator, "balance_point", None),
             )
 
-            # Apply Data
+            if backup_archive or self.coordinator.hourly_archive_known is True:
+                data["hourly_log"], archive_problem = await self._async_restore_archive(
+                    data, backup_archive
+                )
+
+            # Apply Data.  ``_NOT_IN_BACKUP`` fields are ignored when an older
+            # backup has them; see the reasons there.  Nothing awaits until all
+            # of it is in place, so no sensor is replaced and no month archived
+            # between the archive step above and the log set here.
             self.coordinator._correlation_data.clear()
             self.coordinator._correlation_data.update(data.get("correlation_data", {}))
 
@@ -1749,43 +1838,18 @@ class StorageManager:
 
             self.coordinator._daily_history = data.get("daily_history", {})
             self.coordinator._hourly_log = data.get("hourly_log", [])
+            # A backup from before the marks existed says nothing about them.
+            if "invalid_periods" in data:
+                self.coordinator._invalid_periods = periods_from(data["invalid_periods"])
+            self.coordinator.refresh_invalid_periods()
 
             self.coordinator._accumulated_energy_today = data.get("accumulated_energy_today", 0.0)
             self.coordinator._daily_aux_breakdown = data.get("daily_aux_breakdown", {})
             self.coordinator._daily_individual = data.get("daily_individual", {})
             self.coordinator._lifetime_individual = data.get("lifetime_individual", {})
 
-            self.coordinator._collector.energy_hour = data.get("accumulated_energy_hour", 0.0)
-            self.coordinator._collector.expected_energy_hour = data.get("accumulated_expected_energy_hour", 0.0)
-            self.coordinator._collector.aux_impact_hour = data.get("accumulated_aux_impact_hour", 0.0)
-            self.coordinator._collector.orphaned_aux = data.get("accumulated_orphaned_aux", 0.0)
-            self.coordinator._collector.aux_breakdown = data.get("accumulated_aux_breakdown", {})
-            self.coordinator._collector.delta_per_unit.update(data.get("hourly_delta_per_unit", {}))
-            self.coordinator._collector.expected_per_unit.update(data.get("hourly_expected_per_unit", {}))
-            self.coordinator._collector.last_minute_processed = data.get("last_minute_processed")
-            saved_last_hour = data.get("last_hour_processed")
-            if saved_last_hour is not None:
-                self.coordinator._last_hour_processed = int(saved_last_hour)
-            self.coordinator._last_hour_start = _parse_hour_start(
-                data.get("last_hour_start")
-            )
-
-            acc_start_str = data.get("accumulation_start_time")
-            if acc_start_str:
-                self.coordinator._accumulation_start_time = dt_util.parse_datetime(acc_start_str)
-            else:
-                self.coordinator._accumulation_start_time = None
-
-            self.coordinator._last_energy_values = data.get("last_energy_values", {})
-
             self.coordinator.data[ATTR_TDD] = data.get("tdd_accumulated", data.get("hdd_accumulated", 0.0))
-            self.coordinator.data[ATTR_FORECAST_TODAY] = data.get("forecast_today", 0.0)
-            self.coordinator.data[ATTR_TDD_DAILY_STABLE] = data.get("tdd_daily_stable", data.get("hdd_daily_stable", 0.0))
-            self.coordinator.data[ATTR_TEMP_FORECAST_TODAY] = data.get("temp_forecast_today")
 
-            self.coordinator._learned_u_coefficient = data.get("learned_u_coefficient")
-            self.coordinator.data["learned_u_coefficient"] = self.coordinator._learned_u_coefficient
-            self.coordinator._last_midnight_indoor_temp = data.get("last_midnight_indoor_temp")
             self.coordinator._solar_battery_state = data.get("solar_battery_state", 0.0)
             # Solar carry-over reservoir (#896 follow-up) — see async_load_data.
             self.coordinator._solar_carryover_state = data.get("solar_carryover_state", 0.0)
@@ -1793,10 +1857,6 @@ class StorageManager:
             self.coordinator._potential_battery_s = data.get("potential_battery_s", 0.0)
             self.coordinator._potential_battery_e = data.get("potential_battery_e", 0.0)
             self.coordinator._potential_battery_w = data.get("potential_battery_w", 0.0)
-
-            self.coordinator.forecast._cached_long_term_hourly = data.get("cached_long_term_hourly")
-            self.coordinator.forecast._cached_long_term_daily = data.get("cached_long_term_daily")
-            self.coordinator.forecast._cached_forecast_date = data.get("cached_forecast_date")
 
             self.coordinator.data[ATTR_LAST_HOUR_ACTUAL] = data.get("last_hour_actual", 0.0)
             self.coordinator.data[ATTR_LAST_HOUR_EXPECTED] = data.get("last_hour_expected", 0.0)
@@ -1899,10 +1959,21 @@ class StorageManager:
             else:
                 self.coordinator._critical_elev_per_facade_per_unit = {}
 
-            # Restore Unit Modes
-            self.coordinator._unit_modes = data.get("unit_modes", {})
-
-            # Restore Solar Optimizer
+            # Backups made before these fields were included say nothing about
+            # them, so a missing key keeps the current value.
+            forecast = self.coordinator.forecast
+            for key, owner, attr in (
+                ("unit_modes", self.coordinator, "_unit_modes"),
+                ("learned_u_coefficient", self.coordinator, "_learned_u_coefficient"),
+                ("learning_buffer_global", self.coordinator, "_learning_buffer_global"),
+                ("forecast_history", forecast, "_forecast_history"),
+                ("week_plan_history", forecast, "_week_plan_history"),
+            ):
+                if key in data:
+                    setattr(owner, attr, data[key])
+            self.coordinator.data["learned_u_coefficient"] = self.coordinator._learned_u_coefficient
+            forecast._cached_forecast_uncertainty = None
+            # Ignores empty data, so this one keeps the current value too.
             self.coordinator.solar_optimizer.set_data(data.get("solar_optimizer_data", {}))
 
             # Restore Tobit live-learner state — CONDITIONAL on whether
@@ -1931,9 +2002,7 @@ class StorageManager:
                 )
                 loaded_allow_list = data.get("tobit_live_entities", [])
                 if isinstance(loaded_allow_list, list):
-                    self.coordinator._tobit_live_entities = frozenset(
-                        s for s in loaded_allow_list if isinstance(s, str)
-                    )
+                    self.coordinator._tobit_live_entities = self._known_sensors(loaded_allow_list)
                 else:
                     self.coordinator._tobit_live_entities = frozenset()
                 loaded_tobit_stats = data.get("tobit_sufficient_stats", {})
@@ -1963,6 +2032,10 @@ class StorageManager:
             # those are migration safe-defaults, not the backup's
             # intent, so we explicitly do NOT read them.
 
+            if self.coordinator.hourly_archive_enabled is True:
+                # An older backup's log starts long ago.
+                await self.coordinator.async_trim_hourly_log()
+
             await self.async_save_data(force=True)
 
             self.coordinator.statistics.calculate_temp_stats()
@@ -1973,6 +2046,64 @@ class StorageManager:
         except Exception as e:  # noqa: BLE001 — service handler; re-raises after logging so HA surfaces the error
             _LOGGER.error(f"Restore failed: {e}")
             raise e
+        if archive_problem is not None:
+            raise HomeAssistantError(
+                "The backup is restored, except the archived hours: "
+                f"{archive_problem}. Restoring it again adds what is missing."
+            )
+
+    async def _async_restore_archive(
+        self, data: dict, backup_archive
+    ) -> tuple[list[dict], Exception | None]:
+        """Restore the hourly archive; returns the live log to put in place.
+
+        Hours the backup has become what they were, as with everything else
+        that is restored, and hours imported from a CSV file since are gone.
+        Hours logged here since are kept in the archive.  With a retention in
+        days, the log gets the hours inside it from the
+        backup's archive instead (and the archive its files, if Archive has
+        been chosen before).  A problem is returned, not raised, so that the
+        rest of the backup is restored.
+        """
+        archive = self.coordinator._archive
+        known = self.coordinator.hourly_archive_known is True
+        enabled = self.coordinator.hourly_archive_enabled is True
+        log = data.get("hourly_log", [])
+        # The backup's sensors are those of the moment it was made.
+        made_at = timestamp_instant(data.get("last_updated")) or max(
+            filter(None, map(log_entry_instant, log)), default=None
+        )
+        try:
+            if backup_archive and (
+                not isinstance(backup_archive, dict)
+                or backup_archive.get("format") != ARCHIVE_FORMAT
+            ):
+                raise HomeAssistantError(
+                    "the backup's hourly archive cannot be read by this version"
+                )
+            if not known:
+                limit = self.coordinator._hourly_log_max_entries
+                return await archive.async_fill_restored_log(log, backup_archive, [], limit), None
+            async with archive.lock:
+                later = await archive.async_later_edits(backup_archive, made_at)
+                for entry in log:
+                    apply_edits(entry, later)
+                extra = []
+                if not enabled:
+                    limit = self.coordinator._hourly_log_max_entries
+                    # The next trim deletes what is over the limit.
+                    extra = log[:max(0, len(log) - limit)]
+                    log = await archive.async_fill_restored_log(log, backup_archive, later, limit)
+                # The backup's own hours, before they are brought up to date.
+                restored = {log_entry_instant(e) for e in data.get("hourly_log", [])}
+                await archive.async_add_backup(backup_archive, later, extra, restored)
+        except Exception as err:  # noqa: BLE001 — returned, and raised when the rest is restored
+            _LOGGER.error("Restore: the hourly archive was not (all) restored: %s", err)
+            return log, err
+        finally:
+            if known:
+                self.coordinator._archive_state_changed()
+        return log, None
 
     def _append_to_csv_with_schema_evolution(self, file_path: str, row: dict):
         """Append a row to CSV with schema evolution and safe writing."""
@@ -2081,37 +2212,39 @@ class StorageManager:
         if not file_path:
             return
 
+        # Built here, not in the job: a unit renamed meanwhile would be read
+        # under its old id and logged as 0.
+        # Flatten log entry (expand unit breakdown if needed)
+        # We need to flatten unit_breakdown and unit_expected_breakdown
+        row = {
+            "timestamp": log_entry["timestamp"],
+            "hour": log_entry["hour"],
+            "temp": log_entry["temp"],
+            "inertia_temp": log_entry["inertia_temp"],
+            "effective_wind": log_entry["effective_wind"],
+            "wind_bucket": log_entry["wind_bucket"],
+            "wind_bearing": log_entry.get("wind_bearing"),
+            "wind_steadiness": log_entry.get("wind_steadiness"),
+            "actual_kwh": log_entry["actual_kwh"],
+            "expected_kwh": log_entry["expected_kwh"],
+            "forecasted_kwh": log_entry.get("forecasted_kwh", 0.0),
+            "deviation": log_entry["deviation"],
+            "auxiliary_active": log_entry["auxiliary_active"],
+            "solar_factor": log_entry.get("solar_factor", 0.0),
+            "solar_impact_kwh": self.coordinator.hourly_solar_impact_kwh(log_entry),
+            "model_updated": log_entry.get("model_updated", False),
+        }
+
+        # Add columns for each configured sensor.
+        for i, entity_id in enumerate(self.coordinator.energy_sensors):
+             # Actual
+             act = log_entry.get("unit_breakdown", {}).get(entity_id, 0.0)
+             row[f"unit_{i}_actual"] = act
+             # Expected
+             exp = log_entry.get("unit_expected_breakdown", {}).get(entity_id, 0.0)
+             row[f"unit_{i}_expected"] = exp
+
         def _write_row():
-            # Flatten log entry (expand unit breakdown if needed)
-            # We need to flatten unit_breakdown and unit_expected_breakdown
-            row = {
-                "timestamp": log_entry["timestamp"],
-                "hour": log_entry["hour"],
-                "temp": log_entry["temp"],
-                "inertia_temp": log_entry["inertia_temp"],
-                "effective_wind": log_entry["effective_wind"],
-                "wind_bucket": log_entry["wind_bucket"],
-                "wind_bearing": log_entry.get("wind_bearing"),
-                "wind_steadiness": log_entry.get("wind_steadiness"),
-                "actual_kwh": log_entry["actual_kwh"],
-                "expected_kwh": log_entry["expected_kwh"],
-                "forecasted_kwh": log_entry.get("forecasted_kwh", 0.0),
-                "deviation": log_entry["deviation"],
-                "auxiliary_active": log_entry["auxiliary_active"],
-                "solar_factor": log_entry.get("solar_factor", 0.0),
-                "solar_impact_kwh": self.coordinator.hourly_solar_impact_kwh(log_entry),
-                "model_updated": log_entry.get("model_updated", False),
-            }
-
-            # Add columns for each configured sensor.
-            for i, entity_id in enumerate(self.coordinator.energy_sensors):
-                 # Actual
-                 act = log_entry.get("unit_breakdown", {}).get(entity_id, 0.0)
-                 row[f"unit_{i}_actual"] = act
-                 # Expected
-                 exp = log_entry.get("unit_expected_breakdown", {}).get(entity_id, 0.0)
-                 row[f"unit_{i}_expected"] = exp
-
             self._append_to_csv_with_schema_evolution(file_path, row)
 
         try:
@@ -2139,7 +2272,50 @@ class StorageManager:
     async def export_csv_data(self, file_path: str, export_type: str):
         """Export data to CSV."""
         file_path = self._validate_external_path(file_path)
+        if export_type == "daily" or self.coordinator.hourly_archive_enabled is not True:
+            await self._async_export_csv(file_path, export_type)
+            return
+        # Locked: the months are read one by one, twice, and a sensor that is
+        # replaced meanwhile would get two names.
+        try:
+            async with self.coordinator._archive.lock:
+                await self._async_export_csv(file_path, export_type, self.coordinator._archive)
+        finally:
+            self.coordinator._archive_state_changed()
+
+    async def _async_export_csv(
+        self, file_path: str, export_type: str, archive: HourlyArchive | None = None
+    ):
+        """Write the CSV; an hourly one with the hours of ``archive`` first."""
         _LOGGER.info(f"Exporting {export_type} data to {file_path}")
+
+        # Copied here, not in the job: the event loop goes on changing the
+        # live objects while the job runs.  Only what the CSV reads is copied
+        # in depth; other nested fields are left out of the file.
+        units = list(self.coordinator.energy_sensors)
+        if export_type == "daily":
+            data = {day: dict(stats) for day, stats in self.coordinator._daily_history.items()}
+            for stats in data.values():
+                if isinstance(vectors := stats.get("hourly_vectors"), dict):
+                    stats["hourly_vectors"] = {
+                        k: list(v) if isinstance(v, list) else v for k, v in vectors.items()
+                    }
+        else:
+            data = [dict(entry) for entry in self.coordinator._hourly_log]
+            for entry in data:
+                for field in ("unit_breakdown", "unit_expected_breakdown"):
+                    if field in entry:
+                        entry[field] = dict(entry[field])
+
+        def _hours():
+            """Every hour once, in time order, one archived month in memory."""
+            if archive is None:
+                return iter(data)
+            epoch = datetime.min.replace(tzinfo=timezone.utc)
+            live = [(log_entry_instant(entry) or epoch, entry) for entry in data]
+            in_live = {instant for instant, _entry in live}
+            archived = (hour for hour in archive.iter_sync() if hour[0] not in in_live)
+            return (entry for _i, entry in heapq.merge(live, archived, key=lambda hour: hour[0]))
 
         def _write_csv():
             directory = os.path.dirname(file_path)
@@ -2147,7 +2323,6 @@ class StorageManager:
                 os.makedirs(directory, exist_ok=True)
 
             if export_type == "daily":
-                data = self.coordinator._daily_history
                 if not data:
                     return
                 # Get superset of all keys to handle mixed legacy/new entries safely
@@ -2217,28 +2392,26 @@ class StorageManager:
                         writer.writerow(row)
 
             elif export_type == "hourly":
-                data = self.coordinator._hourly_log
-                if not data:
-                    return
                 # Use keys from first item
                 # Need to handle nested dicts (unit_breakdown) if we want them in CSV
                 # For simple export, we might skip nested or JSON dump them.
                 # Let's flatten unit breakdown similar to append_hourly_log_csv
-                if not data:
-                    return
 
                 # Determine columns dynamically
                 # Base columns
                 # From every entry, not the first: optional fields (wind
                 # bearing, dni, ...) and fields added by an update are missing
                 # from some hours, and the oldest hour must not decide.
-                nested = {k for e in data for k, v in e.items() if isinstance(v, dict)}
-                fieldnames = [
-                    k for k in dict.fromkeys(k for e in data for k in e) if k not in nested
-                ]
+                nested: set[str] = set()
+                fields: dict[str, None] = {}
+                for entry in _hours():
+                    fields.update(dict.fromkeys(entry))
+                    nested.update(k for k, v in entry.items() if isinstance(v, dict))
+                if not fields:
+                    return
+                fieldnames = [k for k in fields if k not in nested]
 
                 # Add unit columns
-                units = self.coordinator.energy_sensors
                 for i, eid in enumerate(units):
                     fieldnames.append(f"unit_{i}_actual")
                     fieldnames.append(f"unit_{i}_expected")
@@ -2246,7 +2419,7 @@ class StorageManager:
                 with open(file_path, mode='w', newline='', encoding='utf-8') as f:
                     writer = csv.DictWriter(f, fieldnames=fieldnames)
                     writer.writeheader()
-                    for entry in data:
+                    for entry in _hours():
                         row = {k: v for k, v in entry.items() if k in fieldnames}
                         # Populate unit data
                         ub = entry.get("unit_breakdown", {})
@@ -2263,6 +2436,331 @@ class StorageManager:
              _LOGGER.error(f"CSV Export failed: {e}")
              raise e
 
+    async def _async_merge_with_archive(
+        self, entries: list[dict], is_weather_only: bool
+    ) -> tuple[int, list[dict]]:
+        """:meth:`_merge_imported` when some of the hours are archived.
+
+        Locked: no month moves between looking an hour up and adding it.
+        """
+        archive = self.coordinator._archive
+        imported = {instant: e for e in entries if (instant := log_entry_instant(e))}
+        updated = 0
+        rebuild: set[str] = set()
+        archived: set[datetime] = set()
+        try:
+            async with archive.lock:
+                if is_weather_only:
+                    updated = await archive.async_update_hours({
+                        instant: {k: e[k] for k in _IMPORTED_WEATHER if k in e}
+                        for e in entries if (instant := log_entry_instant(e))
+                    })
+                    days = {e["timestamp"][:10] for e in entries} & {
+                        e["timestamp"][:10] for e in self.coordinator._hourly_log
+                    }
+                else:
+                    archived, per_day = await archive.async_compare(imported)
+                    # Archived by an import that was cut off before the
+                    # summaries were saved.
+                    rebuild = {
+                        day for day, hours in per_day.items()
+                        if day in {e["timestamp"][:10] for e in entries}
+                        and self._summary_lacks_hours(day, hours)
+                    }
+                    days = rebuild | {
+                        e["timestamp"][:10] for instant, e in imported.items()
+                        if instant not in archived
+                    }
+                merged = self._merge_imported(
+                    entries, is_weather_only, archived, await archive.async_days(days), rebuild
+                )
+        except ArchiveError as err:
+            raise HomeAssistantError(
+                f"The archived hours could not be updated: {err}. "
+                "The hours in the log are unchanged; import the file again."
+            ) from err
+        finally:
+            self.coordinator._archive_state_changed()
+        return updated + merged[0], merged[1]
+
+    def _summary_lacks_hours(self, day: str, hours: int) -> bool:
+        """Was a day summarised from fewer than ``hours`` hours, or never?"""
+        summary = self.coordinator._daily_history.get(day)
+        return summary is None or 0 < summary_hours(day, summary) < hours
+
+    def _merge_imported(
+        self,
+        entries: list[dict],
+        is_weather_only: bool,
+        archived: set[datetime] | None = None,
+        archived_days: dict[str, dict[datetime, dict]] | None = None,
+        rebuild: set[str] | None = None,
+    ) -> tuple[int, list[dict]]:
+        """Put imported hours into the log and the daily history.
+
+        Synchronous: the event loop goes on changing the log otherwise.
+        ``archived`` are the imported hours the archive has already, and
+        ``archived_days`` what it holds of the days in question: a day that
+        is partly archived is rebuilt from all of its hours.  ``rebuild`` are
+        days to summarise again even without a new hour.  Returns the
+        number of hours updated and the hours added.
+        """
+        updated_count = 0
+        if is_weather_only:
+            # Weather-only mode: Update existing entries with weather data
+            #
+            # Timestamp comparison must be timezone-aware: live log
+            # entries are written in HA-local time with offset (Oslo
+            # ≈ "+02:00" in CEST), while imports may carry UTC,
+            # local-with-offset, or naive timestamps depending on
+            # the source (ERA5 archive defaults to UTC).  String
+            # equality on the raw ISO form would fail across these
+            # representations even when they point to the same
+            # physical moment, and would mis-handle DST boundaries.
+            # JOIN key is normalised to UTC ISO; date key (used for
+            # orphan-day classification and daily_history lookup)
+            # stays in local time because that is how users — and
+            # _daily_history — refer to calendar days.
+            def _utc_key(ts_str):
+                dt = dt_util.parse_datetime(ts_str)
+                if dt is None:
+                    return None
+                if dt.tzinfo is None:
+                    dt = dt_util.as_local(dt)
+                return dt_util.as_utc(dt).isoformat()
+
+            def _local_date(ts_str):
+                dt = dt_util.parse_datetime(ts_str)
+                if dt is None:
+                    return None
+                if dt.tzinfo is None:
+                    dt = dt_util.as_local(dt)
+                return dt_util.as_local(dt).date().isoformat()
+
+            timestamp_to_entry = {}
+            for e in entries:
+                k = _utc_key(e['timestamp'])
+                if k is not None:
+                    timestamp_to_entry[k] = e
+
+            # Identify all days currently present in hourly_log to avoid conflict with backfill
+            existing_log_days = set()
+            for e in self.coordinator._hourly_log:
+                d = _local_date(e['timestamp'])
+                if d is not None:
+                    existing_log_days.add(d)
+
+            for log_entry in self.coordinator._hourly_log:
+                k = _utc_key(log_entry['timestamp'])
+                if k is None or k not in timestamp_to_entry:
+                    continue
+                weather_data = timestamp_to_entry[k]
+                # Field-conditional merge: only mapped fields
+                # land on the existing entry, so a pure DNI/DHI
+                # enrichment pass leaves temp / wind / cloud
+                # values from live observations untouched.
+                for field in _IMPORTED_WEATHER:
+                    if field in weather_data:
+                        log_entry[field] = weather_data[field]
+                updated_count += 1
+
+            # ROTATED DATA HANDLING: Update daily_history for days NOT in hourly_log
+            # Group orphan entries by date
+            rotated_updates_count = 0
+            orphan_updates_by_date = {}
+
+            for entry in entries:
+                date_str = _local_date(entry['timestamp'])
+                if date_str is None:
+                    continue
+                # Only process if this day is completely missing from hourly_log
+                # (If it's present, _backfill will handle/overwrite it, so we skip)
+                if date_str not in existing_log_days:
+                    orphan_updates_by_date.setdefault(date_str, []).append(entry)
+
+            # Apply updates to daily_history
+            for date_str, daily_entries in orphan_updates_by_date.items():
+                # GUARD: Ensure we have enough hourly data to form valid vectors
+                if len(daily_entries) < 20:
+                    _LOGGER.warning(
+                        f"Weather-only import for {date_str}: Incomplete data ({len(daily_entries)}/24 hours). Skipping vector update to prevent skew."
+                    )
+                    continue
+
+                if date_str in self.coordinator._daily_history:
+                    history_entry = self.coordinator._daily_history[date_str]
+                    vectors = history_entry.get("hourly_vectors")
+
+                    # Initialize vectors if missing (Legacy data support)
+                    if not vectors or not isinstance(vectors, dict):
+                        vectors = {
+                            "temp": [None] * 24,
+                            "wind": [None] * 24,
+                            "tdd": [None] * 24,
+                            "actual_kwh": [None] * 24,
+                        }
+                        if self.coordinator.solar_enabled:
+                            vectors["solar_rad"] = [None] * 24
+                        history_entry["hourly_vectors"] = vectors
+
+                    updated_day = False
+                    tdd_patched_hours: set[int] = set()
+
+                    # Rows of one local hour are folded into its
+                    # slot as aggregate_logs folds log entries: the
+                    # mean of temp / wind / sun, the sum of tdd.  On
+                    # the DST fall-back day slot 2 has two rows.
+                    rows_by_hour: dict[int, list[dict]] = {}
+                    for entry in daily_entries:
+                        hour = entry["hour"]
+                        if 0 <= hour <= 23:
+                            rows_by_hour.setdefault(hour, []).append(entry)
+
+                    def _mean(rows, field):
+                        vals = [r[field] for r in rows if field in r]
+                        return sum(vals) / len(vals) if vals else None
+
+                    for hour, rows in rows_by_hour.items():
+                        # Field-conditional vector update —
+                        # entries from a partial-field
+                        # enrichment pass may not carry every
+                        # weather field.
+                        temp_mean = _mean(rows, "temp")
+                        if temp_mean is not None:
+                            vectors["temp"][hour] = temp_mean
+                        wind_mean = _mean(rows, "effective_wind")
+                        if wind_mean is not None:
+                            vectors["wind"][hour] = wind_mean
+                        tdd_rows = [r["tdd"] for r in rows if "tdd" in r]
+                        if tdd_rows:
+                            vectors["tdd"][hour] = sum(tdd_rows)
+                            tdd_patched_hours.add(hour)
+                        solar_mean = _mean(rows, "solar_factor")
+                        if (self.coordinator.solar_enabled
+                                and "solar_rad" in vectors
+                                and solar_mean is not None):
+                            vectors["solar_rad"][hour] = solar_mean
+                        if len(rows) > 1 or isinstance(vectors.get("hours"), list):
+                            slot_hours = vectors.get("hours")
+                            if not isinstance(slot_hours, list) or len(slot_hours) != 24:
+                                slot_hours = [
+                                    1 if v is not None else None
+                                    for v in vectors["temp"]
+                                ]
+                                vectors["hours"] = slot_hours
+                            slot_hours[hour] = len(rows)
+                        updated_day = True
+
+                    if updated_day:
+                        # Re-calculate daily aggregates from updated vectors
+                        # We use the vectors as source of truth now
+                        # Means per clock hour, so a two-hour slot
+                        # counts twice.
+                        slot_hours = vector_slot_hours(vectors)
+
+                        def _hour_mean(values):
+                            pairs = [
+                                (v, slot_hours[i])
+                                for i, v in enumerate(values[:24])
+                                if v is not None
+                            ]
+                            if not pairs:
+                                return None
+                            return sum(v * n for v, n in pairs) / sum(n for _, n in pairs)
+
+                        valid_tdds = [v for v in vectors["tdd"] if v is not None]
+                        mean_temp = _hour_mean(vectors["temp"])
+                        mean_wind = _hour_mean(vectors["wind"])
+                        mean_solar = _hour_mean(vectors.get("solar_rad", []))
+
+                        if mean_temp is not None:
+                            history_entry["temp"] = round(mean_temp, 1)
+                        if mean_wind is not None:
+                            history_entry["wind"] = round(mean_wind, 1)
+                        if valid_tdds:
+                            history_entry["tdd"] = round(sum(valid_tdds), 1)
+                        if tdd_patched_hours:
+                            # The patched hours carry the current BP,
+                            # the rest the one they were stored at.
+                            # The sum keeps a single BP only when
+                            # those agree or every logged slot was
+                            # patched.
+                            bp_now = self.coordinator.balance_point
+                            stored_bp = finite_float(history_entry.get("balance_point"))
+                            logged_hours = {
+                                h for h, v in enumerate(vectors["tdd"]) if v is not None
+                            }
+                            if logged_hours <= tdd_patched_hours or (
+                                stored_bp is not None and abs(stored_bp - bp_now) < 1e-6
+                            ):
+                                history_entry["balance_point"] = bp_now
+                            else:
+                                history_entry["balance_point"] = None
+                        if mean_solar is not None:
+                            history_entry["solar_factor"] = round(mean_solar, 3)
+
+                        rotated_updates_count += 1
+
+            unique_entries = []  # No new entries in weather-only mode
+            _LOGGER.info(f"Weather-Only: Updated {updated_count} hourly logs. Patched {rotated_updates_count} daily history entries (rotated data).")
+        else:
+            # Full mode: add the hours the log does not have.  Joined
+            # on instants: the same hour can be written with another
+            # UTC offset, for example after a move to another time zone.
+            logged = {log_entry_instant(log) for log in self.coordinator._hourly_log}
+            if archived is not None:
+                logged |= archived
+            unique_entries = [e for e in entries if log_entry_instant(e) not in logged]
+            if archived is not None:
+                # The archive holds an hour once; so must the log.
+                unique_entries = list({log_entry_instant(e): e for e in unique_entries}.values())
+
+            self.coordinator._hourly_log.extend(unique_entries)
+            # By instant, not by string: on the DST fall-back day
+            # "02:00+01:00" sorts before "02:00+02:00" as text.
+            _epoch = datetime.min.replace(tzinfo=timezone.utc)
+            self.coordinator._hourly_log.sort(
+                key=lambda x: (log_entry_instant(x) or _epoch, x["timestamp"])
+            )
+
+        # Determine which days need daily history updates
+        if is_weather_only:
+            # For weather-only, rebuild daily history for all affected days
+            days_to_update = set(e["timestamp"][:10] for e in entries)
+        else:
+            # For full mode, only rebuild for days with new entries
+            days_to_update = set(e["timestamp"][:10] for e in unique_entries) | (rebuild or set())
+
+        if days_to_update:
+            _LOGGER.info(f"Updating daily history for {len(days_to_update)} days.")
+            by_day: dict[str, list[dict]] = {}
+            for e in self.coordinator._hourly_log:
+                by_day.setdefault(e["timestamp"][:10], []).append(e)
+            for day_str in sorted(days_to_update):
+                day_entries = by_day.get(day_str, [])
+                if rest := (archived_days or {}).get(day_str):
+                    day_entries = combine_hours(rest, day_entries)
+                # Not from fewer hours than the summary has: a file can begin
+                # in the middle of a day whose hours have left the log.
+                covered = summary_hours(day_str, self.coordinator._daily_history.get(day_str))
+                if len(day_entries) < covered:
+                    _LOGGER.info(
+                        "Daily history: %s keeps its summary of %d hours; the file and the "
+                        "log have %d.", day_str, covered, len(day_entries),
+                    )
+                elif day_entries:
+                    day = self.coordinator._daily_history.get(day_str)
+                    day = dict(day) if isinstance(day, dict) else {}
+                    update_day_summary(day, self.coordinator._aggregate_daily_logs(day_entries))
+                    # Spread from the metered total, which may be another one
+                    # now.  A retrain makes it again.
+                    day.pop("track_b_cop_distribution", None)
+                    self.coordinator._daily_history[day_str] = day
+
+            # Backfill to ensure consistency and enrich any other potential partial days
+            self.coordinator._backfill_daily_from_hourly()
+        return updated_count, unique_entries
+
     async def import_csv_data(self, file_path: str, mapping: dict, update_model: bool = True):
         """Import historical data from CSV."""
         file_path = self._validate_external_path(file_path)
@@ -2270,6 +2768,15 @@ class StorageManager:
             raise FileNotFoundError(f"CSV file not found: {file_path}")
 
         _LOGGER.info(f"Starting CSV import from {file_path}. Update model: {update_model}")
+        # The hours live logging has yet to add: the current one and, until the
+        # first update after it began, the one the last update was in.  Hours
+        # between the two had no updates and are never logged live.
+        current_hour = hour_start_utc(dt_util.now())
+        pending_hour = self.coordinator._last_hour_start
+        archive = (
+            self.coordinator._archive
+            if self.coordinator.hourly_archive_enabled is True else None
+        )
 
         def _process_csv():
             """Process the CSV file in a background thread."""
@@ -2321,6 +2828,7 @@ class StorageManager:
 
             new_log_entries = []
             learning_count = 0
+            unfinished_count = 0
 
             for row in all_rows:
                 try:
@@ -2328,9 +2836,16 @@ class StorageManager:
                     if not ts:
                         continue
 
-                    # Ensure timezone awareness (assume local if naive)
-                    if ts.tzinfo is None:
-                        ts = dt_util.as_local(ts)
+                    # Local time like the live log, whose days and hours are
+                    # read off the timestamp (a naive one is taken as local).
+                    ts = dt_util.as_local(ts)
+
+                    # Live logging adds this hour when it ends; a row for it
+                    # here would count the hour twice.
+                    row_hour = hour_start_utc(ts)
+                    if row_hour >= current_hour or row_hour == pending_hour:
+                        unfinished_count += 1
+                        continue
 
                     # In weather-only mode each field is optional and only
                     # gets included when the source column was mapped AND
@@ -2452,6 +2967,12 @@ class StorageManager:
                     _LOGGER.warning(f"Skipping row in CSV due to processing error: {e}. Row: {row}")
                     continue
 
+            if unfinished_count:
+                _LOGGER.warning(
+                    "CSV import: skipped %d row(s) for hours that have not ended; "
+                    "the integration logs them itself", unfinished_count,
+                )
+
             # Inertia temperature on the axis every other path uses ("One
             # inertia axis"): the whole kernel over the hourly history, cut
             # at a gap > tau.  The logged hours count as history, so an
@@ -2459,6 +2980,24 @@ class StorageManager:
             # it and vice versa.  Both learning passes below key on it.
             if not weather_only_mode and new_log_entries:
                 existing = list(self.coordinator._hourly_log or [])
+                if archive is not None:
+                    # After the copy above: a month that is archived just now
+                    # is then in both, which does no harm, never in neither.
+                    # The longest kernel is a week.
+                    start, end = (log_entry_instant(new_log_entries[i]) for i in (0, -1))
+                    existing = [
+                        {"timestamp": e["timestamp"], "temp": e.get("temp")}
+                        for _i, e in archive.iter_sync(start - timedelta(days=8), end)
+                    ] + existing
+                    # Before anything is learned.  A bare imported hour would
+                    # win over the archived one when its file is put back.
+                    months = {entry_month(e) for e in new_log_entries}
+                    if bad := sorted(n for n in archive.unreadable if n[:7] in months):
+                        raise HomeAssistantError(
+                            "Nothing is imported, because the file has hours in months "
+                            f"with an archive file that cannot be read: {', '.join(bad)}. "
+                            "Put the archive file back from a backup, or delete it."
+                        )
                 inertia = inertia_temperatures(
                     existing + new_log_entries,
                     self.coordinator.inertia_weights,
@@ -2469,9 +3008,14 @@ class StorageManager:
                         entry["inertia_temp"] = round(value, 2)
                         entry["temp_key"] = str(int(round(value)))
 
+            # The file's readings for a period the user has marked as wrong
+            # are the same wrong readings: imported, but not learned.
+            stamp_hours(self.coordinator, new_log_entries)
+            learnable = [e for e in new_log_entries if not house_marked_invalid(e)]
+
             # Track A: per-hour learning (only when daily_learning_mode is off)
             if update_model and not weather_only_mode and not self.coordinator.daily_learning_mode:
-                for entry in new_log_entries:
+                for entry in learnable:
                     temp_key = entry.get("temp_key", str(int(round(entry["temp"]))))
                     status = self.coordinator.learning.learn_from_historical_import(
                         temp_key=temp_key,
@@ -2492,8 +3036,13 @@ class StorageManager:
             # effectively DirectMeter (actual kWh from the CSV).
             if update_model and self.coordinator.daily_learning_mode and new_log_entries:
                 daily_batches: dict[str, list] = {}
-                for entry in new_log_entries:
+                invalid_days = {
+                    e["timestamp"][:10] for e in new_log_entries if house_marked_invalid(e)
+                }
+                for entry in learnable:
                     date_str = entry["timestamp"][:10]
+                    if date_str in invalid_days:
+                        continue
                     daily_batches.setdefault(date_str, []).append(entry)
 
                 for date_str, day_entries in sorted(daily_batches.items()):
@@ -2535,244 +3084,18 @@ class StorageManager:
                 # Check if we're in weather-only mode by looking at first entry
                 is_weather_only = "actual_kwh" not in entries[0]
 
-                if is_weather_only:
-                    # Weather-only mode: Update existing entries with weather data
-                    #
-                    # Timestamp comparison must be timezone-aware: live log
-                    # entries are written in HA-local time with offset (Oslo
-                    # ≈ "+02:00" in CEST), while imports may carry UTC,
-                    # local-with-offset, or naive timestamps depending on
-                    # the source (ERA5 archive defaults to UTC).  String
-                    # equality on the raw ISO form would fail across these
-                    # representations even when they point to the same
-                    # physical moment, and would mis-handle DST boundaries.
-                    # JOIN key is normalised to UTC ISO; date key (used for
-                    # orphan-day classification and daily_history lookup)
-                    # stays in local time because that is how users — and
-                    # _daily_history — refer to calendar days.
-                    def _utc_key(ts_str):
-                        dt = dt_util.parse_datetime(ts_str)
-                        if dt is None:
-                            return None
-                        if dt.tzinfo is None:
-                            dt = dt_util.as_local(dt)
-                        return dt_util.as_utc(dt).isoformat()
-
-                    def _local_date(ts_str):
-                        dt = dt_util.parse_datetime(ts_str)
-                        if dt is None:
-                            return None
-                        if dt.tzinfo is None:
-                            dt = dt_util.as_local(dt)
-                        return dt_util.as_local(dt).date().isoformat()
-
-                    updated_count = 0
-                    timestamp_to_entry = {}
-                    for e in entries:
-                        k = _utc_key(e['timestamp'])
-                        if k is not None:
-                            timestamp_to_entry[k] = e
-
-                    # Identify all days currently present in hourly_log to avoid conflict with backfill
-                    existing_log_days = set()
-                    for e in self.coordinator._hourly_log:
-                        d = _local_date(e['timestamp'])
-                        if d is not None:
-                            existing_log_days.add(d)
-
-                    for log_entry in self.coordinator._hourly_log:
-                        k = _utc_key(log_entry['timestamp'])
-                        if k is None or k not in timestamp_to_entry:
-                            continue
-                        weather_data = timestamp_to_entry[k]
-                        # Field-conditional merge: only mapped fields
-                        # land on the existing entry, so a pure DNI/DHI
-                        # enrichment pass leaves temp / wind / cloud
-                        # values from live observations untouched.
-                        for field in ('temp', 'tdd', 'bp_at_log_time', 'effective_wind',
-                                       'wind_bucket', 'solar_factor',
-                                       'dni', 'dhi'):
-                            if field in weather_data:
-                                log_entry[field] = weather_data[field]
-                        updated_count += 1
-
-                    # ROTATED DATA HANDLING: Update daily_history for days NOT in hourly_log
-                    # Group orphan entries by date
-                    rotated_updates_count = 0
-                    orphan_updates_by_date = {}
-
-                    for entry in entries:
-                        date_str = _local_date(entry['timestamp'])
-                        if date_str is None:
-                            continue
-                        # Only process if this day is completely missing from hourly_log
-                        # (If it's present, _backfill will handle/overwrite it, so we skip)
-                        if date_str not in existing_log_days:
-                            orphan_updates_by_date.setdefault(date_str, []).append(entry)
-
-                    # Apply updates to daily_history
-                    for date_str, daily_entries in orphan_updates_by_date.items():
-                        # GUARD: Ensure we have enough hourly data to form valid vectors
-                        if len(daily_entries) < 20:
-                            _LOGGER.warning(
-                                f"Weather-only import for {date_str}: Incomplete data ({len(daily_entries)}/24 hours). Skipping vector update to prevent skew."
-                            )
-                            continue
-
-                        if date_str in self.coordinator._daily_history:
-                            history_entry = self.coordinator._daily_history[date_str]
-                            vectors = history_entry.get("hourly_vectors")
-
-                            # Initialize vectors if missing (Legacy data support)
-                            if not vectors or not isinstance(vectors, dict):
-                                vectors = {
-                                    "temp": [None] * 24,
-                                    "wind": [None] * 24,
-                                    "tdd": [None] * 24,
-                                    "actual_kwh": [None] * 24,
-                                }
-                                if self.coordinator.solar_enabled:
-                                    vectors["solar_rad"] = [None] * 24
-                                history_entry["hourly_vectors"] = vectors
-
-                            updated_day = False
-                            tdd_patched_hours: set[int] = set()
-
-                            # Rows of one local hour are folded into its
-                            # slot as aggregate_logs folds log entries: the
-                            # mean of temp / wind / sun, the sum of tdd.  On
-                            # the DST fall-back day slot 2 has two rows.
-                            rows_by_hour: dict[int, list[dict]] = {}
-                            for entry in daily_entries:
-                                hour = entry["hour"]
-                                if 0 <= hour <= 23:
-                                    rows_by_hour.setdefault(hour, []).append(entry)
-
-                            def _mean(rows, field):
-                                vals = [r[field] for r in rows if field in r]
-                                return sum(vals) / len(vals) if vals else None
-
-                            for hour, rows in rows_by_hour.items():
-                                # Field-conditional vector update —
-                                # entries from a partial-field
-                                # enrichment pass may not carry every
-                                # weather field.
-                                temp_mean = _mean(rows, "temp")
-                                if temp_mean is not None:
-                                    vectors["temp"][hour] = temp_mean
-                                wind_mean = _mean(rows, "effective_wind")
-                                if wind_mean is not None:
-                                    vectors["wind"][hour] = wind_mean
-                                tdd_rows = [r["tdd"] for r in rows if "tdd" in r]
-                                if tdd_rows:
-                                    vectors["tdd"][hour] = sum(tdd_rows)
-                                    tdd_patched_hours.add(hour)
-                                solar_mean = _mean(rows, "solar_factor")
-                                if (self.coordinator.solar_enabled
-                                        and "solar_rad" in vectors
-                                        and solar_mean is not None):
-                                    vectors["solar_rad"][hour] = solar_mean
-                                if len(rows) > 1 or isinstance(vectors.get("hours"), list):
-                                    slot_hours = vectors.get("hours")
-                                    if not isinstance(slot_hours, list) or len(slot_hours) != 24:
-                                        slot_hours = [
-                                            1 if v is not None else None
-                                            for v in vectors["temp"]
-                                        ]
-                                        vectors["hours"] = slot_hours
-                                    slot_hours[hour] = len(rows)
-                                updated_day = True
-
-                            if updated_day:
-                                # Re-calculate daily aggregates from updated vectors
-                                # We use the vectors as source of truth now
-                                # Means per clock hour, so a two-hour slot
-                                # counts twice.
-                                slot_hours = vector_slot_hours(vectors)
-
-                                def _hour_mean(values):
-                                    pairs = [
-                                        (v, slot_hours[i])
-                                        for i, v in enumerate(values[:24])
-                                        if v is not None
-                                    ]
-                                    if not pairs:
-                                        return None
-                                    return sum(v * n for v, n in pairs) / sum(n for _, n in pairs)
-
-                                valid_tdds = [v for v in vectors["tdd"] if v is not None]
-                                mean_temp = _hour_mean(vectors["temp"])
-                                mean_wind = _hour_mean(vectors["wind"])
-                                mean_solar = _hour_mean(vectors.get("solar_rad", []))
-
-                                if mean_temp is not None:
-                                    history_entry["temp"] = round(mean_temp, 1)
-                                if mean_wind is not None:
-                                    history_entry["wind"] = round(mean_wind, 1)
-                                if valid_tdds:
-                                    history_entry["tdd"] = round(sum(valid_tdds), 1)
-                                if tdd_patched_hours:
-                                    # The patched hours carry the current BP,
-                                    # the rest the one they were stored at.
-                                    # The sum keeps a single BP only when
-                                    # those agree or every logged slot was
-                                    # patched.
-                                    bp_now = self.coordinator.balance_point
-                                    stored_bp = finite_float(history_entry.get("balance_point"))
-                                    logged_hours = {
-                                        h for h, v in enumerate(vectors["tdd"]) if v is not None
-                                    }
-                                    if logged_hours <= tdd_patched_hours or (
-                                        stored_bp is not None and abs(stored_bp - bp_now) < 1e-6
-                                    ):
-                                        history_entry["balance_point"] = bp_now
-                                    else:
-                                        history_entry["balance_point"] = None
-                                if mean_solar is not None:
-                                    history_entry["solar_factor"] = round(mean_solar, 3)
-
-                                rotated_updates_count += 1
-
-                    unique_entries = []  # No new entries in weather-only mode
-                    _LOGGER.info(f"Weather-Only: Updated {updated_count} hourly logs. Patched {rotated_updates_count} daily history entries (rotated data).")
+                if archive is None:
+                    updated_count, unique_entries = self._merge_imported(entries, is_weather_only)
                 else:
-                    # Full mode: Add new entries as before
-                    existing_timestamps = {log['timestamp'] for log in self.coordinator._hourly_log}
-                    unique_entries = [e for e in entries if e['timestamp'] not in existing_timestamps]
-
-                    self.coordinator._hourly_log.extend(unique_entries)
-                    # By instant, not by string: on the DST fall-back day
-                    # "02:00+01:00" sorts before "02:00+02:00" as text.
-                    _epoch = datetime.min.replace(tzinfo=timezone.utc)
-                    self.coordinator._hourly_log.sort(
-                        key=lambda x: (log_entry_instant(x) or _epoch, x["timestamp"])
+                    updated_count, unique_entries = await self._async_merge_with_archive(
+                        entries, is_weather_only
                     )
-
-                # Determine which days need daily history updates
-                if is_weather_only:
-                    # For weather-only, rebuild daily history for all affected days
-                    days_to_update = set(e["timestamp"][:10] for e in entries)
-                else:
-                    # For full mode, only rebuild for days with new entries
-                    days_to_update = set(e["timestamp"][:10] for e in unique_entries)
-
-                if days_to_update:
-                    _LOGGER.info(f"Updating daily history for {len(days_to_update)} days.")
-                    for day_str in sorted(days_to_update):
-                        day_entries = [e for e in self.coordinator._hourly_log if e["timestamp"].startswith(day_str)]
-                        if day_entries:
-                            self.coordinator._daily_history[day_str] = self.coordinator._aggregate_daily_logs(day_entries)
-
-                    # Backfill to ensure consistency and enrich any other potential partial days
-                    self.coordinator._backfill_daily_from_hourly()
 
                 # Trim hourly log AFTER daily history rebuild so that imported
                 # days beyond the retention window are still aggregated into
-                # daily_history before being dropped (#820).
-                if not is_weather_only:
-                    max_entries = self.coordinator._hourly_log_max_entries
-                    if len(self.coordinator._hourly_log) > max_entries:
-                        del self.coordinator._hourly_log[:-max_entries]
+                # daily_history before being dropped (#820) or archived.
+                if archive is not None or not is_weather_only:
+                    await self.coordinator.async_trim_hourly_log()
 
                 await self.async_save_data(force=True)
 

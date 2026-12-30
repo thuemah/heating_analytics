@@ -180,6 +180,11 @@ class LearningConfig:
     # None = follow learning_enabled.
     per_unit_learning_enabled: bool | None = None
 
+    # A significant energy sensor did not report this hour
+    # (``helpers.global_learning_paused``): global base and aux learning
+    # stop, per-unit learning continues.
+    global_learning_paused: bool = False
+
     # Per-direction screen presence (#826).  None = legacy / use composite floor.
     # When set, controls how correction_percent attenuates each cardinal
     # direction independently in :meth:`SolarCalculator._screen_transmittance_vector`.
@@ -280,7 +285,7 @@ class HourlyObservation:
     guest_impact_kwh: float
     expected_kwh: float  # Accumulated expected (minute-by-minute)
     base_expected_kwh: float  # Physics base (no aux/solar)
-    unit_breakdown: dict[str, float]  # {entity_id: kwh}
+    unit_breakdown: dict[str, float]  # {entity_id: metered kwh}; 0.0 = reported, absent = did not
     unit_expected: dict[str, float]  # {entity_id: expected_kwh}
     unit_expected_base: dict[str, float]  # {entity_id: base_expected_kwh}
 
@@ -617,6 +622,23 @@ def hourly_learning_sensors(
             if isinstance(strategy, DirectMeter)
         ]
     return list(energy_sensors)
+
+
+def unmetered_sensors(
+    strategies: dict[str, LearningStrategy],
+    daily_learning_mode: bool,
+) -> frozenset[str]:
+    """Sensors whose own meter does not feed the global model.
+
+    The Track C MPC unit under daily learning: its share of the global
+    buckets and of the U-coefficient comes from the MPC distribution.
+    """
+    if not daily_learning_mode:
+        return frozenset()
+    return frozenset(
+        sid for sid, strategy in strategies.items()
+        if isinstance(strategy, WeightedSmear) and strategy.use_synthetic
+    )
 
 
 class ObservationCollector:

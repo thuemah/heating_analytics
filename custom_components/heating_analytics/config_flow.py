@@ -9,6 +9,11 @@ Architecture notes for contributors
   conversion, key stripping.  New config fields should be normalised here.
 - ``SelectSelector`` returns **string** values.  Convert to the correct type
   in ``_build_final_data`` before storage (see CONF_HOURLY_LOG_RETENTION_DAYS).
+- The hourly-log choice is one field in the form and two keys in storage.
+  "Archive" is stored as ``CONF_HOURLY_LOG_ARCHIVE: True`` plus a number of
+  days, which an older version can read after a downgrade.  A string in the
+  field is a choice just made in this flow; an int is the stored number of
+  days, and then the stored flag is left as it is.
 - ``_needs_feature_config_step()`` always returns True — wind tuning is always
   shown.  Do not "optimise" this to conditionally skip the step.
 - Wind *sensor* fields are behind ``_CONF_DEDICATED_WIND`` (UI-only, not
@@ -59,6 +64,9 @@ One deliberate exception: ``experimental_4d_primary`` exists only on
 ``{four_d_readiness}`` placeholder belongs only to that step's description —
 ``advanced`` supplies no ``description_placeholders`` and would render it
 literally.  Both are pinned by ``tests/test_translations_4d_readiness.py``.
+
+The texts of the services live in the same two files (``services`` and
+``selector``), not in ``services.yaml``.
 """
 from __future__ import annotations
 
@@ -124,6 +132,8 @@ from .const import (
     CONF_HOURLY_LOG_RETENTION_DAYS,
     DEFAULT_HOURLY_LOG_RETENTION_DAYS,
     HOURLY_LOG_RETENTION_OPTIONS,
+    CONF_HOURLY_LOG_ARCHIVE,
+    ARCHIVE_RETENTION_DAYS_FALLBACK,
     CONF_EXPERIMENTAL_4D_PRIMARY,
     DEFAULT_EXPERIMENTAL_4D_PRIMARY,
 )
@@ -134,6 +144,8 @@ _LOGGER = logging.getLogger(__name__)
 _CONF_LOAD_SHIFT = "overnight_load_shift_correction"
 # UI-only key — not stored. Derived from wind_speed_sensor presence on load.
 _CONF_DEDICATED_WIND = "use_dedicated_wind_sensor"
+# UI-only value of CONF_HOURLY_LOG_RETENTION_DAYS.  Never stored in that key.
+_RETENTION_ARCHIVE = "archive"
 
 # Readiness lines for the 4D solar setting (#1062), surfaced in the
 # reconfigure_advanced step description via ``description_placeholders``.
@@ -400,11 +412,18 @@ class HeatingAnalyticsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if not data.get(key):
                 data.pop(key, None)
 
-        # Hourly log retention: SelectSelector returns a string, store as int (#820).
-        if CONF_HOURLY_LOG_RETENTION_DAYS in data:
-            data[CONF_HOURLY_LOG_RETENTION_DAYS] = int(data[CONF_HOURLY_LOG_RETENTION_DAYS])
-        else:
-            data[CONF_HOURLY_LOG_RETENTION_DAYS] = DEFAULT_HOURLY_LOG_RETENTION_DAYS
+        # Hourly log retention: SelectSelector returns a string, store as int
+        # (#820).  Archive is a flag beside the number (#1167); see the
+        # module docstring for how a new choice is told from a stored one.
+        retention = data.get(CONF_HOURLY_LOG_RETENTION_DAYS, DEFAULT_HOURLY_LOG_RETENTION_DAYS)
+        if retention == _RETENTION_ARCHIVE:
+            retention = ARCHIVE_RETENTION_DAYS_FALLBACK
+            data[CONF_HOURLY_LOG_ARCHIVE] = True
+        elif isinstance(retention, str) and CONF_HOURLY_LOG_ARCHIVE in data:
+            # Not added when it was never there: its presence tells the
+            # coordinator that archive files may exist.
+            data[CONF_HOURLY_LOG_ARCHIVE] = False
+        data[CONF_HOURLY_LOG_RETENTION_DAYS] = int(retention)
 
         # Ensure wind tuning fields have defaults.  Defaults are in m/s and
         # must NOT be converted — only user-submitted values (in display units)
@@ -698,15 +717,17 @@ class HeatingAnalyticsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # stored retention value is an int (converted in _build_final_data),
         # so cast to str here or the form falls back to the first option on
         # reconfigure and a no-op submit would overwrite the user's choice.
+        # An int beside a set archive flag is only the number kept for older
+        # versions: the choice is Archive.  A string is this flow's own.
+        retention = g(CONF_HOURLY_LOG_RETENTION_DAYS, DEFAULT_HOURLY_LOG_RETENTION_DAYS)
+        if not isinstance(retention, str) and g(CONF_HOURLY_LOG_ARCHIVE) is True:
+            retention = _RETENTION_ARCHIVE
         schema[vol.Optional(
-            CONF_HOURLY_LOG_RETENTION_DAYS,
-            default=str(g(CONF_HOURLY_LOG_RETENTION_DAYS, DEFAULT_HOURLY_LOG_RETENTION_DAYS)),
+            CONF_HOURLY_LOG_RETENTION_DAYS, default=str(retention),
         )] = selector.SelectSelector(
             selector.SelectSelectorConfig(
-                options=[
-                    selector.SelectOptionDict(value=str(v), label=f"{v} days")
-                    for v in HOURLY_LOG_RETENTION_OPTIONS
-                ],
+                options=[*map(str, HOURLY_LOG_RETENTION_OPTIONS), _RETENTION_ARCHIVE],
+                translation_key="hourly_log_retention",
                 mode=selector.SelectSelectorMode.DROPDOWN,
             )
         )

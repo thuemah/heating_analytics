@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from collections.abc import Collection
+from typing import TYPE_CHECKING
 
-from homeassistant.util import dt as dt_util
 
 from .const import (
     ATTR_LAST_HOUR_ACTUAL,
@@ -39,9 +40,19 @@ from .const import (
 # Module scope, not function scope: a function-level import pulled in
 # ``homeassistant.components.repairs`` on the first hour boundary — a
 # blocking import inside the event loop.  No cycle: ``repairs`` imports
-# only ``const`` from this package.
-from .repairs import async_check_dni_dhi_outage
-from .helpers import hour_start_utc
+# only ``const`` and ``helpers`` from this package.
+from .repairs import (
+    async_check_dni_dhi_outage,
+    async_check_lost_sensors,
+    async_check_off_units,
+    async_check_open_marks,
+)
+from .daily_processor import hour_learning_paused
+from .invalid_periods import invalid_units_at
+from .helpers import INVALID_KEY, as_utc_instant, hour_start_utc, log_entry_instant
+
+if TYPE_CHECKING:
+    from .observation import HourlyObservation
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -183,6 +194,7 @@ class HourlyProcessor:
         solar_normalization_delta: float = 0.0,
         is_solar_dominant: bool = False,
         solar_dominant_entities: tuple[str, ...] = (),
+        invalid_units: Collection[str] = (),
     ) -> "HourlyObservation":
         """Build an immutable HourlyObservation from current coordinator state.
 
@@ -191,7 +203,6 @@ class HourlyProcessor:
         """
         from .observation import HourlyObservation
 
-        n = self.coordinator._collector.sample_count
         hc = self.coordinator._collector.humidity_count
         avg_humidity = round(self.coordinator._collector.humidity_sum / hc, 1) if hc > 0 else None
 
@@ -227,10 +238,13 @@ class HourlyProcessor:
             guest_impact_kwh=guest_impact_kwh,
             expected_kwh=expected_kwh,
             base_expected_kwh=base_expected_kwh,
+            # The meter map: a reported 0 kWh stays, unlike in the log.
+            # Learning skips an absent unit as "did not report", and one
+            # whose readings the user has marked as wrong the same way.
             unit_breakdown={
                 eid: round(kwh, 3)
                 for eid, kwh in self.coordinator._hourly_delta_per_unit.items()
-                if kwh > 0
+                if eid not in invalid_units
             },
             unit_expected={
                 eid: round(kwh, 3)
@@ -473,7 +487,7 @@ class HourlyProcessor:
         for entity_id, actual_kwh in self.coordinator._hourly_delta_per_unit.items():
             unit_mode = self.coordinator.get_unit_mode(entity_id)
             if unit_mode in (MODE_GUEST_HEATING, MODE_GUEST_COOLING):
-                # Guest units are not tracked in expected - their full consumption is the impact
+                # Everything a guest unit used is the impact
                 guest_impact_kwh += actual_kwh
             elif unit_mode in (MODE_OFF, MODE_DHW):
                 # Off and DHW energy do not inform the space-heating model
@@ -486,6 +500,10 @@ class HourlyProcessor:
         # Use the accumulated expected energy (Weighted sum of Normal/Aux minutes)
         # This ensures the log matches the "Expected So Far" calculation and respects mixed hours.
         expected_kwh = self.coordinator._collector.expected_energy_hour
+        guest_expected_kwh = self.coordinator._guest_share_kwh(
+            self.coordinator._hourly_expected_per_unit, expected_kwh,
+            closed_hour_start, temp_key,
+        )
 
         # Forecasted (Plan) - Shadow Forecasting Logic
         # Calculate predictions for ALL sources using REFERENCE weather locked at midnight.
@@ -530,6 +548,18 @@ class HourlyProcessor:
         if not f_item_blended: forecasted_kwh = expected_kwh
         if not f_item_primary: forecasted_kwh_primary = forecasted_kwh
         if not f_item_secondary: forecasted_kwh_secondary = forecasted_kwh
+
+        # The guest units' part of the plan, for the deviation from it.  An
+        # hour without a plan is read as expected_kwh, so with that part.
+        guest_forecast_kwh = guest_expected_kwh
+        if forecasted_kwh and f_item_blended and self.coordinator.has_guest_units:
+            plan_units = self.coordinator.forecast._process_forecast_item(
+                f_item_blended, list(local_inertia_seed), weather_wind_unit, current_cloud,
+            )[6]
+            guest_forecast_kwh = self.coordinator._guest_share_kwh(
+                {eid: stats.get("net_kwh", 0.0) for eid, stats in plan_units.items()},
+                forecasted_kwh, closed_hour_start, temp_key,
+            )
 
         # Calculate Base Expected (for Learning Reference)
         # This is the PHYSICAL BASE (without Aux or Solar)
@@ -806,13 +836,19 @@ class HourlyProcessor:
         # Update Last Hour Data in Coordinator
         self.coordinator.data[ATTR_LAST_HOUR_ACTUAL] = round(total_energy_kwh, 3)
         self.coordinator.data[ATTR_LAST_HOUR_EXPECTED] = round(expected_kwh, 3)
-        self.coordinator.data[ATTR_LAST_HOUR_DEVIATION] = round(total_energy_kwh - expected_kwh, 3)
+        # Without guests; the log entry below keeps metered - expected.
+        house_kwh = total_energy_kwh - guest_impact_kwh
+        house_expected_kwh = expected_kwh - guest_expected_kwh
+        self.coordinator.data[ATTR_LAST_HOUR_DEVIATION] = round(house_kwh - house_expected_kwh, 3)
         self.coordinator.data["last_hour_wind_bucket"] = wind_bucket
         self.coordinator.data["last_hour_solar_impact_kwh"] = round(effective_solar_impact, 3)
         self.coordinator.data["last_hour_guest_impact_kwh"] = round(guest_impact_kwh, 3)
 
-        _denom = max(expected_kwh, ENERGY_GUARD_THRESHOLD, 0.5 * (solar_impact + solar_wasted))
-        self.coordinator.data[ATTR_LAST_HOUR_DEVIATION_PCT] = round(((total_energy_kwh - expected_kwh) / _denom) * 100, 1)
+        def _deviation_pct(actual, expected):
+            denom = max(expected, ENERGY_GUARD_THRESHOLD, 0.5 * (solar_impact + solar_wasted))
+            return round(((actual - expected) / denom) * 100, 1)
+
+        self.coordinator.data[ATTR_LAST_HOUR_DEVIATION_PCT] = _deviation_pct(house_kwh, house_expected_kwh)
 
         if self.coordinator._collector.sample_count > 0:
             # Determine Learning Eligibility
@@ -847,6 +883,14 @@ class HourlyProcessor:
                 for mode in self.coordinator._unit_modes.values()
             )
 
+            # Units whose readings the user has marked as wrong
+            # (invalid_periods.py).  To learning they did not report; what
+            # they metered is logged as usual.
+            invalid_units = invalid_units_at(
+                self.coordinator,
+                as_utc_instant(self.coordinator._collector.start_time or current_time),
+            )
+
             # Solar shutdown detection (#838).
             # Identifies VP units whose thermostat cut the compressor because
             # sun-heated rooms exceeded setpoint.  Such hours produce
@@ -864,7 +908,10 @@ class HourlyProcessor:
                 potential_vector=_potential_vector,
                 energy_sensors=self.coordinator.energy_sensors,
                 unit_modes=self.coordinator._unit_modes,
-                unit_actual_kwh=self.coordinator._hourly_delta_per_unit,
+                unit_actual_kwh={
+                    eid: kwh for eid, kwh in self.coordinator._hourly_delta_per_unit.items()
+                    if eid not in invalid_units
+                },
                 unit_expected_base_kwh=self.coordinator._hourly_expected_base_per_unit,
                 unit_min_base=self.coordinator._per_unit_min_base_thresholds or None,
                 solar_affected_entities=getattr(
@@ -929,6 +976,7 @@ class HourlyProcessor:
                 solar_normalization_delta=solar_normalization_delta,
                 is_solar_dominant=is_solar_dominant,
                 solar_dominant_entities=solar_dominant_entities,
+                invalid_units=invalid_units,
             )
 
             # Delegate Learning to LearningManager (#775 Phase 3)
@@ -943,6 +991,13 @@ class HourlyProcessor:
                 self.coordinator.daily_learning_mode,
             )
 
+            # Units whose meter reported this hour, zero hours included.
+            # ``unit_breakdown`` drops a unit at 0 kWh, so without this a
+            # zero hour (learned as 0 by live per-unit learning) cannot be
+            # told from an offline sensor (skipped).  Read through
+            # ``helpers.unit_hour_reported_kwh``.
+            units_reporting = sorted(self.coordinator._hourly_delta_per_unit)
+
             learning_config = LearningConfig(
                 learning_enabled=should_learn,
                 solar_enabled=self.coordinator.solar_enabled,
@@ -955,6 +1010,18 @@ class HourlyProcessor:
                 aux_affected_entities=self.coordinator.aux_affected_entities,
                 has_guest_activity=has_guest_activity,
                 per_unit_learning_enabled=should_learn_per_unit,
+                # Decided on the fields the hour is logged with below, so a
+                # retrain decides the same.
+                global_learning_paused=hour_learning_paused(
+                    self.coordinator,
+                    {
+                        "units_reporting": units_reporting,
+                        "unit_expected_base": obs.unit_expected_base,
+                        "unit_modes": obs.unit_modes,
+                        "model_base_before": round(obs.base_expected_kwh, 5),
+                        INVALID_KEY: invalid_units,
+                    },
+                ),
                 screen_config=self.coordinator.screen_config,
                 screen_affected_entities=self.coordinator._screen_affected_set,
                 solar_affected_entities=self.coordinator._solar_affected_set,
@@ -1014,12 +1081,6 @@ class HourlyProcessor:
                 for eid, kwh in self.coordinator._hourly_delta_per_unit.items()
                 if kwh > 0
             }
-            # Units whose meter reported this hour, zero hours included.
-            # ``unit_breakdown`` drops a unit at 0 kWh, so without this a
-            # zero hour (learned as 0 by live per-unit learning) cannot be
-            # told from an offline sensor (skipped).  Read through
-            # ``helpers.unit_hour_reported_kwh``.
-            units_reporting = sorted(self.coordinator._hourly_delta_per_unit)
 
             # Prepare Unit Expected Breakdown for Log
             # This captures the true "mixed" expectation for the hour (solving "Majority Rule" contamination)
@@ -1127,6 +1188,7 @@ class HourlyProcessor:
                 "tdd": round(tdd_contribution, 3),
                 "unit_breakdown": unit_breakdown,
                 "units_reporting": units_reporting,
+                **({INVALID_KEY: invalid_units} if invalid_units else {}),
                 "unit_expected_breakdown": unit_expected_breakdown,
                 "unit_expected_base": unit_expected_base_log,
                 "temp_key": temp_key,
@@ -1155,10 +1217,14 @@ class HourlyProcessor:
                 "forecasted_kwh_gross_secondary": round(forecasted_kwh_gross_secondary, 3) if forecasted_kwh_gross_secondary is not None else None,
                 "forecast_source": f_item_blended.get("_source") if f_item_blended else None,
                 "deviation": round(total_energy_kwh - expected_kwh, 3),
-                "deviation_pct": self.coordinator.data.get(ATTR_LAST_HOUR_DEVIATION_PCT, 0.0),
+                "deviation_pct": _deviation_pct(total_energy_kwh, expected_kwh),
                 "auxiliary_active": is_aux_dominant,
                 "aux_impact_kwh": aux_impact_kwh,
                 "guest_impact_kwh": round(guest_impact_kwh, 3),
+                # The guest units' part of expected_kwh; absent = 0.
+                "guest_expected_kwh": round(guest_expected_kwh, 3),
+                # Their part of forecasted_kwh.
+                "guest_forecast_kwh": round(guest_forecast_kwh, 3),
                 "solar_pipeline_schema_version": 1,
                 "dni_dhi_source": dni_dhi_source,
                 "solar_factor": round(avg_solar_factor, 3),
@@ -1266,18 +1332,25 @@ class HourlyProcessor:
             # Guard against duplicate entries (e.g., crash-at-boundary + restart scenario).
             # Live appends are monotonic in timestamp, so comparing the tail is enough — O(1)
             # instead of scanning ~8760 entries every hour-boundary.  CSV import re-sorts the
-            # log by timestamp (storage.py), which preserves the tail-is-latest invariant
-            # because any new real-time entry is at least an hour after every imported entry.
+            # log by timestamp (storage.py), which preserves the tail-is-latest invariant:
+            # a new real-time entry is later than every imported one, except below.
             entry_ts = log_entry["timestamp"]
-            if self.coordinator._hourly_log and self.coordinator._hourly_log[-1].get("timestamp") == entry_ts:
+            log = self.coordinator._hourly_log
+            if log and log[-1].get("timestamp") == entry_ts:
                 _LOGGER.warning(f"Duplicate hourly entry detected for {entry_ts}, skipping append.")
             else:
-                self.coordinator._hourly_log.append(log_entry)
+                previous = log_entry_instant(log[-1]) if log else None
+                instant = log_entry_instant(log_entry)
+                log.append(log_entry)
+                # After missed updates, an import can have added hours later
+                # than the one that was still open.
+                if previous is not None and instant is not None and instant < previous:
+                    log.sort(
+                        key=lambda e: log_entry_instant(e) or datetime.min.replace(tzinfo=timezone.utc)
+                    )
 
-            # Retention Policy (#820): configurable via hourly_log_retention_days.
-            max_entries = self.coordinator._hourly_log_max_entries
-            if len(self.coordinator._hourly_log) > max_entries:
-                del self.coordinator._hourly_log[:-max_entries]
+            # Retention (#820): a number of days, or the archive (#1167).
+            await self.coordinator.async_trim_hourly_log()
 
             _LOGGER.info(f"Hourly Update: Temp={avg_temp:.1f}, Wind={wind_bucket}, Energy={total_energy_kwh:.2f}, Solar={avg_solar_factor:.2f}")
 
@@ -1300,6 +1373,9 @@ class HourlyProcessor:
         # irradiance, and skipping the freshest hour costs one hour of
         # that budget.  Never raises; see ``repairs.py``.
         async_check_dni_dhi_outage(self.coordinator.hass, self.coordinator)
+        async_check_lost_sensors(self.coordinator.hass, self.coordinator)
+        async_check_off_units(self.coordinator.hass, self.coordinator)
+        async_check_open_marks(self.coordinator.hass, self.coordinator)
 
         # Save Logic (force save on hourly boundary)
         await self.coordinator._async_save_data(force=True)

@@ -162,7 +162,7 @@ class TestMidnightSyncFallback:
         )
 
         day_logs = [_day_log(h) for h in range(24)]
-        result = await track_c_coord._run_track_c_midnight_sync(day_logs, "2026-04-20")
+        result = await track_c_coord._daily_processor.run_track_c_midnight_sync(day_logs, "2026-04-20")
 
         assert result is not None
         total, dist, source, smear = result
@@ -203,7 +203,7 @@ class TestMidnightSyncFallback:
         )
 
         day_logs = [_day_log(h) for h in range(24)]
-        result = await track_c_coord._run_track_c_midnight_sync(day_logs, "2026-04-20")
+        result = await track_c_coord._daily_processor.run_track_c_midnight_sync(day_logs, "2026-04-20")
 
         assert result is not None
         _, _, source, _smear = result
@@ -224,7 +224,7 @@ class TestMidnightSyncFallback:
         track_c_coord._daily_processor.fetch_mpc_buffer_and_cop = AsyncMock(return_value=None)
 
         day_logs = [_day_log(h) for h in range(24)]
-        result = await track_c_coord._run_track_c_midnight_sync(day_logs, "2026-04-20")
+        result = await track_c_coord._daily_processor.run_track_c_midnight_sync(day_logs, "2026-04-20")
 
         # Snapshot date mismatch → no fallback → Option B skip.
         assert result is None
@@ -238,7 +238,7 @@ class TestMidnightSyncFallback:
         track_c_coord._track_c_snapshot = None
 
         day_logs = [_day_log(h) for h in range(24)]
-        result = await track_c_coord._run_track_c_midnight_sync(day_logs, "2026-04-20")
+        result = await track_c_coord._daily_processor.run_track_c_midnight_sync(day_logs, "2026-04-20")
 
         assert result is None
 

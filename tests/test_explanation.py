@@ -305,72 +305,24 @@ def test_format_forecast_weather_context(formatter):
     text = formatter.format_forecast_weather_context(temp=11.9, wind=1.0)
     assert "Driven by chilly (11.9°C)" in text
 
-def test_format_behavioral_deviation_guest_mode(formatter):
-    """Test that guest mode explanation adapts based on guest impact ratio."""
-    top_contributor = {"name": "Living Room Heater", "deviation": 1.0}
-    deviation_pct = 50.0
-
-    # Scenario 1: Dominant guest impact (90% = >50%)
-    deviation_kwh = 10.0
-    guest_impact_kwh = 9.0
-    text = formatter.format_behavioral_deviation(
+@pytest.mark.parametrize(
+    ("deviation_kwh", "guest_kwh", "text"),
+    [
+        (10.0, 9.0, "Using 10.0 kWh (+50.0%) more than typical - mainly from Living Room Heater"
+                    " - guest heaters used 9.0 kWh, which is not counted"),
+        (-3.0, 2.0, "Using 3.0 kWh (50.0%) less than typical - good job!"
+                    " - guest heaters used 2.0 kWh, which is not counted"),
+        (0.4, 9.0, "Consumption matches expectations"
+                   " - guest heaters used 9.0 kWh, which is not counted"),
+        (0.4, 0.5, "Consumption matches expectations"),
+    ],
+)
+def test_format_behavioral_deviation_guest_mode(formatter, deviation_kwh, guest_kwh, text):
+    """Guest use is not part of the deviation: it explains nothing, and is mentioned."""
+    assert formatter.format_behavioral_deviation(
         deviation_kwh=deviation_kwh,
-        deviation_pct=deviation_pct,
-        top_contributor=top_contributor,
+        deviation_pct=50.0 if deviation_kwh > 0 else -50.0,
+        top_contributor={"name": "Living Room Heater", "deviation": 1.0},
         weather_impact=None,
-        guest_impact_kwh=guest_impact_kwh
-    )
-    assert "primarily due to guest heaters" in text
-    assert "consuming 9.0 kWh" in text
-    assert "Living Room Heater" not in text
-
-    # Scenario 2: Significant but not dominant (40% = 30-50%)
-    guest_impact_kwh = 4.0
-    text = formatter.format_behavioral_deviation(
-        deviation_kwh=deviation_kwh,
-        deviation_pct=deviation_pct,
-        top_contributor=top_contributor,
-        weather_impact=None,
-        guest_impact_kwh=guest_impact_kwh
-    )
-    assert "Guest heaters account for 4.0 kWh" in text
-    assert "Living Room Heater contributing" in text
-    assert "primarily" not in text
-
-    # Scenario 3: Minor guest impact (20% = <30%)
-    guest_impact_kwh = 2.0
-    text = formatter.format_behavioral_deviation(
-        deviation_kwh=deviation_kwh,
-        deviation_pct=deviation_pct,
-        top_contributor=top_contributor,
-        weather_impact=None,
-        guest_impact_kwh=guest_impact_kwh
-    )
-    assert "primarily due to guest heaters" not in text
-    assert "Guest heaters account for" not in text
-    assert "Living Room Heater" in text
-
-    # Scenario 4: Negative deviation with guest heaters active
-    deviation_kwh = -3.0
-    guest_impact_kwh = 2.0
-    text = formatter.format_behavioral_deviation(
-        deviation_kwh=deviation_kwh,
-        deviation_pct=-15.0,
-        top_contributor=top_contributor,
-        weather_impact=None,
-        guest_impact_kwh=guest_impact_kwh
-    )
-    assert "despite guest heaters consuming 2.0 kWh" in text
-    assert "excellent efficiency" in text
-
-    # Scenario 5: Low deviation, guest mode active (should not trigger)
-    deviation_kwh = 0.4
-    guest_impact_kwh = 0.4
-    text = formatter.format_behavioral_deviation(
-        deviation_kwh=deviation_kwh,
-        deviation_pct=deviation_pct,
-        top_contributor=top_contributor,
-        weather_impact=None,
-        guest_impact_kwh=guest_impact_kwh
-    )
-    assert "matches expectations" in text
+        guest_impact_kwh=guest_kwh,
+    ) == text

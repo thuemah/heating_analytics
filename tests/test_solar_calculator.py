@@ -173,15 +173,15 @@ def test_calculate_unit_coefficient_non_numeric(calculator, coordinator):
     coeff = calculator.calculate_unit_coefficient("unit_1", "invalid", "cooling")
     assert coeff['s'] == DEFAULT_SOLAR_COEFF_COOLING
 
-def test_apply_correction(calculator, coordinator):
+def test_saturation_net(calculator, coordinator):
     # Heating (Temp 10 < 15): Subtract solar
     # Base 10, Impact 2 => 8
-    assert calculator.apply_correction(10.0, 2.0, 10.0) == 8.0
+    assert calculator.calculate_saturation(10.0, 2.0, 10.0)[2] == 8.0
 
     # Clamping
-    assert calculator.apply_correction(1.0, 2.0, 10.0) == 0.0
+    assert calculator.calculate_saturation(1.0, 2.0, 10.0)[2] == 0.0
 
     # Cooling (Temp 20 > 15): Add solar
     # Base 10, Impact 2 => 12
-    assert calculator.apply_correction(10.0, 2.0, 20.0) == 12.0
+    assert calculator.calculate_saturation(10.0, 2.0, 20.0)[2] == 12.0
 

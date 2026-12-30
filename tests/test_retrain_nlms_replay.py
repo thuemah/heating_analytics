@@ -1,4 +1,4 @@
-"""Tests for NLMS-replay + 3-pass EM-lite in retrain_from_history (#847).
+"""Tests for NLMS-replay in retrain_from_history (#847).
 
 Verifies that:
 
@@ -7,20 +7,11 @@ Verifies that:
    per-direction transmittance (#826), and updates solar coefficients via
    the same NLMS path used by live learning.
 
-2. ``LearningManager.compute_on_the_fly_solar_delta`` recomputes
-   ``solar_normalization_delta`` for an hour using CURRENT coefficients,
-   signing by unit mode (heating positive, cooling negative, DHW/OFF zero).
+2. ``retrain_from_history`` Track A runs one SNR-weighted base pass and then
+   the NLMS replay against the final base, with and without ``reset_first``.
+   The stored ``solar_normalization_delta`` does not bias the base.
 
-3. ``retrain_from_history`` Track A with ``reset_first=True`` runs the
-   three-pass EM-lite: base priming → NLMS replay → base refinement.
-   The priming pass uses solar_norm=0 (avoiding stored-delta contamination);
-   the refinement pass uses on-the-fly delta from the refreshed coefficients.
-
-4. ``retrain_from_history`` Track A with ``reset_first=False`` keeps the
-   existing single-pass behaviour and appends NLMS replay at the end so
-   post-retrain coefficients are refreshed against the final base.
-
-5. Response payload reports ``solar_replay_updates`` and ``em_passes``.
+3. Response payload reports ``solar_replay_updates`` and ``em_passes``.
 """
 from unittest.mock import MagicMock, AsyncMock
 
@@ -32,175 +23,9 @@ from custom_components.heating_analytics.solar import SolarCalculator
 from custom_components.heating_analytics.const import (
     SOLAR_LEARNING_MIN_BASE,
     MODE_HEATING,
-    MODE_COOLING,
-    MODE_DHW,
 )
 from custom_components.heating_analytics.retrain import RetrainEngine
 from tests.helpers import bind_inertia_axis
-
-
-# -----------------------------------------------------------------------------
-# Unit-level: compute_on_the_fly_solar_delta
-# -----------------------------------------------------------------------------
-
-class TestOnTheFlyDelta:
-    """Recompute solar_normalization_delta from current coefficients."""
-
-    def _solar_calc(self):
-        coord = MagicMock()
-        coord.screen_config = (True, True, True)
-        return SolarCalculator(coord)
-
-    def test_heating_mode_positive_delta(self):
-        """Heating unit with solar gain → positive delta.
-
-        Note: log ``unit_modes`` for a heating unit is *empty* by design
-        (coordinator.py filters MODE_HEATING out).  The function must
-        resolve heating via the default when a sensor is absent from
-        ``unit_modes``.  Test reflects this by leaving unit_modes={}.
-        """
-        lm = LearningManager()
-        entry = {
-            "correction_percent": 100.0,
-            "solar_vector_s": 0.5,
-            "solar_vector_e": 0.0,
-            "solar_vector_w": 0.0,
-            "unit_modes": {},  # matches real log shape for all-heating hour
-        }
-        coeffs = {"sensor.heater1": {
-            "heating": {"s": 1.0, "e": 0.0, "w": 0.0},
-            "cooling": {"s": 0.0, "e": 0.0, "w": 0.0},
-        }}
-        delta = lm.compute_on_the_fly_solar_delta(
-            entry,
-            solar_calculator=self._solar_calc(),
-            screen_config=(True, True, True),
-            solar_coefficients_per_unit=coeffs,
-            energy_sensors=["sensor.heater1"],
-        )
-        assert delta == pytest.approx(0.5)
-
-    def test_regression_empty_unit_modes_does_not_zero_delta(self):
-        """Explicit regression for the B1 bug: pre-fix, an all-heating
-        hour (empty unit_modes in log) returned 0 and silently neutralised
-        Pass 3 refinement.  Post-fix, the function iterates energy_sensors
-        and the coefficient is applied."""
-        lm = LearningManager()
-        entry = {
-            "correction_percent": 100.0,
-            "solar_vector_s": 0.4,
-            "solar_vector_e": 0.1,
-            "solar_vector_w": 0.0,
-            "unit_modes": {},  # all-heating hour
-        }
-        coeffs = {"sensor.heater1": {
-            "heating": {"s": 0.8, "e": 0.0, "w": 0.0},
-            "cooling": {"s": 0.0, "e": 0.0, "w": 0.0},
-        }}
-        delta = lm.compute_on_the_fly_solar_delta(
-            entry,
-            solar_calculator=self._solar_calc(),
-            screen_config=(True, True, True),
-            solar_coefficients_per_unit=coeffs,
-            energy_sensors=["sensor.heater1"],
-        )
-        assert delta > 0.0, "B1 regression: empty unit_modes must not zero out heating delta"
-        assert delta == pytest.approx(0.8 * 0.4)
-
-    def test_cooling_mode_negates_contribution(self):
-        """Cooling unit → impact subtracted from delta (inverted semantics)."""
-        lm = LearningManager()
-        entry = {
-            "correction_percent": 100.0,
-            "solar_vector_s": 0.5,
-            "solar_vector_e": 0.0,
-            "solar_vector_w": 0.0,
-            "unit_modes": {"sensor.heater1": MODE_COOLING},
-        }
-        # Cooling regime carries the test coefficient (#868: per-mode lookup).
-        coeffs = {"sensor.heater1": {
-            "heating": {"s": 0.0, "e": 0.0, "w": 0.0},
-            "cooling": {"s": 1.0, "e": 0.0, "w": 0.0},
-        }}
-        delta = lm.compute_on_the_fly_solar_delta(
-            entry,
-            solar_calculator=self._solar_calc(),
-            screen_config=(True, True, True),
-            solar_coefficients_per_unit=coeffs,
-            energy_sensors=["sensor.heater1"],
-        )
-        # Cooling: impact = 0.5 but subtracted (sun adds demand in cooling)
-        assert delta == pytest.approx(-0.5)
-
-    def test_dhw_off_modes_contribute_zero(self):
-        """DHW / OFF modes contribute nothing to delta."""
-        lm = LearningManager()
-        entry = {
-            "correction_percent": 100.0,
-            "solar_vector_s": 0.5,
-            "solar_vector_e": 0.0,
-            "solar_vector_w": 0.0,
-            "unit_modes": {"sensor.heater1": MODE_DHW},
-        }
-        coeffs = {"sensor.heater1": {
-            "heating": {"s": 1.0, "e": 0.0, "w": 0.0},
-            "cooling": {"s": 0.0, "e": 0.0, "w": 0.0},
-        }}
-        delta = lm.compute_on_the_fly_solar_delta(
-            entry,
-            solar_calculator=self._solar_calc(),
-            screen_config=(True, True, True),
-            solar_coefficients_per_unit=coeffs,
-            energy_sensors=["sensor.heater1"],
-        )
-        assert delta == pytest.approx(0.0)
-
-    def test_missing_coefficient_skips_unit(self):
-        """Units without learned coeffs contribute zero to delta."""
-        lm = LearningManager()
-        entry = {
-            "correction_percent": 100.0,
-            "solar_vector_s": 0.5,
-            "solar_vector_e": 0.0,
-            "solar_vector_w": 0.0,
-            "unit_modes": {},  # both heating (log omits heating)
-        }
-        coeffs = {"sensor.heater1": {
-            "heating": {"s": 1.0, "e": 0.0, "w": 0.0},
-            "cooling": {"s": 0.0, "e": 0.0, "w": 0.0},
-        }}  # heater2 missing
-        delta = lm.compute_on_the_fly_solar_delta(
-            entry,
-            solar_calculator=self._solar_calc(),
-            screen_config=(True, True, True),
-            solar_coefficients_per_unit=coeffs,
-            energy_sensors=["sensor.heater1", "sensor.heater2"],
-        )
-        # Only heater1 contributes (0.5); heater2 skipped (no coeff)
-        assert delta == pytest.approx(0.5)
-
-    def test_zero_solar_returns_zero_delta(self):
-        """Dark hour (zero vector) → zero delta regardless of coefficients."""
-        lm = LearningManager()
-        entry = {
-            "correction_percent": 100.0,
-            "solar_vector_s": 0.0,
-            "solar_vector_e": 0.0,
-            "solar_vector_w": 0.0,
-            "unit_modes": {},
-        }
-        coeffs = {"sensor.heater1": {
-            "heating": {"s": 5.0, "e": 5.0, "w": 5.0},
-            "cooling": {"s": 0.0, "e": 0.0, "w": 0.0},
-        }}
-        delta = lm.compute_on_the_fly_solar_delta(
-            entry,
-            solar_calculator=self._solar_calc(),
-            screen_config=(True, True, True),
-            solar_coefficients_per_unit=coeffs,
-            energy_sensors=["sensor.heater1"],
-        )
-        assert delta == pytest.approx(0.0)
 
 
 # -----------------------------------------------------------------------------
@@ -713,9 +538,8 @@ class TestRetrainTrackAThreePass:
 
         await RetrainEngine(coord).retrain_from_history(reset_first=True
         )
-        # Refinement pass uses on-the-fly delta; solar coeffs were learned
-        # against dark hours (no signal) so coeff stays tiny/unset → delta=0
-        # in refinement pass.  Bucket converges to raw 1.0, not 3.0.
+        # The base pass learns raw actuals, so the bucket converges to 1.0,
+        # not 3.0.
         assert coord._correlation_data["10"]["normal"] == pytest.approx(1.0, abs=0.1)
 
 

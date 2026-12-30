@@ -16,15 +16,19 @@ from .const import (
     MODE_HEATING,
 )
 from .helpers import (
-    REGIME_SPLIT_KEYS,
+    INVALID_KEY,
     aux_affected_entities_of,
     first_reported_instants,
+    global_learning_paused,
     hour_slots,
     hour_start_utc,
     mean_wind_bearing,
     recorded_balance_points,
+    summary_hours,
+    update_day_summary,
 )
 from .learning import unit_regime_energy
+from .observation import unmetered_sensors
 from .thermodynamics import ThermodynamicEngine
 
 _LOGGER = logging.getLogger(__name__)
@@ -117,6 +121,27 @@ def resmear_track_c_day(coordinator, day_logs: list[dict], day_record: dict) -> 
     )
     moved_share = moved / (2.0 * old_total) if old_total > 0 else 0.0
     return distribution, {"status": method, "moved_share": moved_share}
+
+
+def hour_learning_paused(coordinator, entry: dict) -> bool:
+    """:func:`helpers.global_learning_paused` at the coordinator's settings."""
+    return global_learning_paused(
+        entry,
+        coordinator.energy_sensors,
+        unmetered_sensors(coordinator._unit_strategies, coordinator.daily_learning_mode),
+    )
+
+
+def day_learning_invalid(coordinator, day_logs: list[dict]) -> bool:
+    """Must daily learning leave the day out because of wrong readings?
+
+    One hour is enough.  A day with a few silent hours is learned at its
+    metered total, because a returning meter delivers what it counted
+    meanwhile; a meter that was wrong never does.
+    """
+    return any(
+        e.get(INVALID_KEY) and hour_learning_paused(coordinator, e) for e in day_logs
+    )
 
 
 def per_unit_replay_context(coordinator) -> dict:
@@ -515,18 +540,17 @@ class DailyProcessor:
                     # Logs are partial (pruned). Skip backfill for this day.
                     # We assume daily history is the source of truth for totals.
                     continue
+                if len(logs) < summary_hours(date_key, curr):
+                    # The rest of the day has left the log.  Energy alone does
+                    # not show it on a day with little consumption.
+                    continue
 
                 # Logs are complete (or match history). Enrich daily history.
                 # We overwrite to ensure consistency (Sum of Parts == Whole)
-                self.coordinator._daily_history[date_key].update(agg)
-                if "regime_heating_kwh" not in agg:
-                    # The logs cannot support a split (imported rows without
-                    # a per-unit breakdown); drop one stored earlier rather
-                    # than leave it describing different data.
-                    for key in REGIME_SPLIT_KEYS:
-                        curr.pop(key, None)
+                update_day_summary(curr, agg)
                 updated_count += 1
 
+        self.coordinator.refresh_invalid_periods()
         if updated_count > 0:
             _LOGGER.info(f"Backfilled/Enriched {updated_count} daily history entries from hourly logs.")
 
@@ -971,7 +995,6 @@ class DailyProcessor:
 
         Pure: writes nothing.  ``None`` when the smearing fails.
         """
-        from homeassistant.util import dt as _dt
         from .thermodynamics import ThermodynamicEngine
 
         # Build weather data from hourly log (same logic as Track C): one row
@@ -1109,6 +1132,7 @@ class DailyProcessor:
             }
 
         self.coordinator._daily_history[key] = daily_stats
+        self.coordinator.refresh_invalid_periods()
 
         # Daily Learning Mode — baseline selection and strategy dispatch (#776)
         current_indoor_temp = None
@@ -1210,7 +1234,16 @@ class DailyProcessor:
             and q_adjusted > 0
             and not track_c_outage_skip  # #855 Option B
         ):
-            if len(day_logs) >= 22:
+            # Hours a significant sensor missed do not count towards the 22.
+            # A day that still passes keeps its metered total: a meter that
+            # comes back normally delivers what it counted meanwhile, and if
+            # it does not, at most 2 of 24 hours are missing.
+            learn_logs = [
+                e for e in day_logs if not hour_learning_paused(self.coordinator, e)
+            ]
+            if day_learning_invalid(self.coordinator, day_logs):
+                _LOGGER.info("Daily Learning skipped: the day has meter readings marked as invalid")
+            elif len(learn_logs) >= 22:
                 # U-coefficient: always updated daily regardless of track.
                 observed_u = q_adjusted / daily_stats["tdd"]
                 if self.coordinator._learned_u_coefficient is None:
@@ -1222,13 +1255,13 @@ class DailyProcessor:
                 if track_c_distribution:
                     # --- Track C: per-hour bucket learning via strategies (#776) ---
                     bucket_updates = self.apply_strategies_to_global_model(
-                        day_logs, track_c_distribution,
+                        learn_logs, track_c_distribution,
                     )
                     _LOGGER.info(f"Track C Strategy Learning: {bucket_updates} bucket updates from 24 hours.")
                 else:
                     # --- Track B bucket learning ---
                     cop_smeared = await self.try_track_b_cop_smearing(
-                        day_logs, q_adjusted, key,
+                        learn_logs, q_adjusted, key,
                     )
                     if cop_smeared:
                         _LOGGER.info(f"Track B COP-smeared: {cop_smeared} bucket updates from 24 hours.")
@@ -1261,7 +1294,7 @@ class DailyProcessor:
                         # track_c_outage_skip guards the parent block.
                         self.coordinator._daily_history[key].setdefault("track_used", "B_flat")
             else:
-                _LOGGER.info(f"Daily Learning skipped: Incomplete day ({len(day_logs)}/24 hours)")
+                _LOGGER.info(f"Daily Learning skipped: Incomplete day ({len(learn_logs)}/24 usable hours)")
 
         self.coordinator.data["learned_u_coefficient"] = self.coordinator._learned_u_coefficient
 

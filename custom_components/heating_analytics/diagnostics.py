@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import date as _date, datetime, timedelta
+from datetime import datetime, timedelta
 
 from homeassistant.util import dt as dt_util
 
@@ -27,27 +27,27 @@ from .const import (
     REPAIR_DNI_DHI_OUTAGE_WINDOW_HOURS,
     REPAIR_DNI_DHI_OUTAGE_MAX_AGE_DAYS,
     MODE_COOLING,
-    MODE_DHW,
     MODE_GUEST_COOLING,
     MODE_GUEST_HEATING,
     MODE_HEATING,
-    MODE_OFF,
-    SOLAR_BATTERY_DECAY,
 )
 from .helpers import (
+    INVALID_KEY,
     UNIT_LEARNING_SKIP_REASONS,
     as_utc_instant,
     aux_affected_entities_of,
     compute_base_ema_step,
     first_reported_instants,
     hour_start_utc,
+    house_marked_invalid,
     log_entry_instant,
     unit_hour_reported_kwh,
     unit_learning_skip_reason,
+    unit_marked_invalid,
 )
 # Home Assistant's diagnostics platform: it looks this name up in this module.
 from .config_entry_diagnostics import async_get_config_entry_diagnostics  # noqa: F401
-from .daily_processor import resmear_track_c_day
+from .daily_processor import hour_learning_paused, resmear_track_c_day
 from .learning import (
     compute_snr_weight,
     evaluate_4d_learning_readiness,
@@ -55,7 +55,6 @@ from .learning import (
 )
 from .solar import (
     SolarCalculator,
-    resolve_dni_dhi,
     reconstruct_hour_inputs,
     HOUR_INPUT_FAIL_SUN_BELOW_HORIZON,
 )
@@ -85,8 +84,7 @@ def paired_loss_improvement(
     short version is that the candidate handed to this function is the
     argmin over the sweep grid and is then tested on the same residuals
     that selected it, so the raw t statistic is not a p-value and must
-    not be presented as one.  Two adjustments below make the screen
-    harsh enough to be useful anyway.
+    not be presented as one.
 
     The replays are *paired*: the same hours are replayed under two
     parameter settings, so ``baseline_residuals[h]`` and
@@ -110,9 +108,10 @@ def paired_loss_improvement(
         candidate_residuals: per-hour residuals under the candidate.
             Index-aligned with the baseline; see ``_replay_score``.
         n_candidates_considered: how many candidates the argmin chose
-            from.  Drives the selection penalty.  The default of 1 means
-            "no selection took place" and applies no penalty — only pass
-            that for a genuinely pre-specified comparison.
+            from, counted as independent ones.  Drives the selection
+            penalty; the default of 1 applies none.  The decay sweep uses
+            the default because its candidates are near-copies of each
+            other (measured, see the constant).
 
     Returns a dict carrying ``mean_improvement``, ``std_error`` (after
     serial-correlation inflation), ``t_statistic``, the
@@ -192,6 +191,20 @@ def paired_loss_improvement(
         "n_candidates_considered": n_candidates_considered,
         "significant": t_stat >= threshold,
     }
+
+
+def _decay_windows_disagree(
+    evening: float, morning: float, live: float,
+) -> bool:
+    """Whether the morning window contradicts the evening's decay value.
+
+    One 0.05 grid step apart is agreement: requiring the same step withheld
+    56 % of 143 real improvements in simulated logs, one step 6 %.  But a
+    morning optimum nearer the live setting than the recommendation speaks
+    against the change, however small the change is.
+    """
+    distance = abs(morning - evening)
+    return distance > 0.05 + 1e-9 or abs(morning - live) < distance - 1e-9
 
 
 def _coerce_scalar(value, default: float) -> float:
@@ -595,6 +608,8 @@ class DiagnosticsEngine:
             ts = entry.get("timestamp", "")
             if cutoff_str and ts[:10] < cutoff_str:
                 continue
+            if house_marked_invalid(entry):
+                continue
             solar_f = entry.get("solar_factor")
             actual = entry.get("actual_kwh")
             expected = entry.get("expected_kwh")
@@ -788,6 +803,9 @@ class DiagnosticsEngine:
         for entry in self.coordinator._hourly_log:
             ts = entry.get("timestamp", "")
             if cutoff_str and ts[:10] < cutoff_str:
+                continue
+            # As the global model: a Track C unit's own meter is not in it.
+            if entry.get(INVALID_KEY) and hour_learning_paused(self.coordinator, entry):
                 continue
             solar_f = entry.get("solar_factor")
             if solar_f is None or solar_f >= DARK_SOLAR_FACTOR_THRESHOLD:
@@ -1009,6 +1027,16 @@ class DiagnosticsEngine:
             verdict = "issues_found"
         else:
             verdict = "ok"
+
+        if self.coordinator._invalid_periods:
+            result["invalid_periods"] = {
+                "periods": [dict(p) for p in self.coordinator._invalid_periods],
+                "hours_left_out": sum(
+                    1 for entry in self.coordinator._hourly_log
+                    if (not cutoff_str or entry.get("timestamp", "")[:10] >= cutoff_str)
+                    and house_marked_invalid(entry)
+                ),
+            }
 
         result["summary"] = {
             "verdict": verdict,
@@ -1299,7 +1327,6 @@ class DiagnosticsEngine:
             solar_impact_raw = entry.get("solar_impact_raw_kwh", 0.0)
             solar_impact_eff = entry.get("solar_impact_kwh", 0.0)
             aux_active = entry.get("auxiliary_active", False)
-            guest_kwh = entry.get("guest_impact_kwh", 0.0)
             unit_modes = entry.get("unit_modes", {})
             unit_expected_base = entry.get("unit_expected_breakdown", {})
             # Solar shutdown (#838): missing on legacy logs → empty list means
@@ -1311,7 +1338,7 @@ class DiagnosticsEngine:
             if solar_factor < 0.01 and solar_impact_eff > 0.05:
                 actual_total = entry.get("actual_kwh", 0.0)
                 expected_total = entry.get("expected_kwh", 0.0)
-                if expected_total > 0.05:
+                if expected_total > 0.05 and not house_marked_invalid(entry):
                     battery_residuals.append(actual_total - expected_total)
                     # Paired expectation, for the relative-deviation gate
                     # in ``_assess_battery_bias``.  Index-aligned with
@@ -1326,7 +1353,11 @@ class DiagnosticsEngine:
             # k-only sweep uses (preferring the heating-gated field, falling
             # back to the legacy aggregate).
             day_key = ts[:10]
-            actual_total = entry.get("actual_kwh", 0.0)
+            # ``None``: the hour is replayed (its sun is real) but not scored,
+            # because the user has marked its readings as wrong.
+            actual_total = (
+                None if house_marked_invalid(entry) else entry.get("actual_kwh", 0.0)
+            )
             expected_total = entry.get("expected_kwh", 0.0)
             day_wasted = entry.get(
                 "solar_heating_wasted_kwh",
@@ -2994,7 +3025,7 @@ class DiagnosticsEngine:
                         alt_release = (
                             main_alt + k_alt * carry_alt * (1 - decay_alt)
                         )
-                        if h in window:
+                        if h in window and actual is not None:
                             # Counterfactual derivation:
                             #   base[t]      = expected[t] + live_release[t]
                             #   expected_alt = base[t] − alt_release[t]
@@ -3118,17 +3149,11 @@ class DiagnosticsEngine:
             # reader so widening the grid cannot surface such a value as
             # advice.
             requires_k_change = changed and best[1] != k_live
-            # ``len(surface)`` is the number of candidates that actually
-            # qualified and competed in the argmin — not len(DECAY_GRID) ×
-            # len(K_GRID), since candidates below the hour floor are
-            # skipped and never had a chance to win.  Penalising for
-            # comparisons that did not happen would be as wrong as
-            # penalising for none.
-            significance = paired_loss_improvement(
-                live_residuals,
-                best_residuals,
-                n_candidates_considered=max(1, len(surface)),
-            )
+            # No ``n_candidates_considered``: a penalty for ten independent
+            # candidates hid nearly every real improvement.  Widening the
+            # grid (``K_GRID``) means measuring this again; see
+            # ``const.BATTERY_RECOMMENDATION_MIN_T``.
+            significance = paired_loss_improvement(live_residuals, best_residuals)
 
             # Did the sweep produce evidence at all?  Two ways it can run
             # and conclude nothing, and neither is visible in the hour
@@ -3161,15 +3186,14 @@ class DiagnosticsEngine:
 
             # Two windows disagreeing about the optimum is evidence that
             # the recommendation is window-specific overfitting rather
-            # than a property of the building.  Previously computed,
-            # reported next to the recommendation, and not acted on.
-            # Compares decay only, consistent with ``changed`` above: k is
-            # not a recommendable parameter, so disagreement about it is
-            # not disagreement about the recommendation.
+            # than a property of the building.  Compares decay only,
+            # consistent with ``changed`` above: k is not a recommendable
+            # parameter, so disagreement about it is not disagreement about
+            # the recommendation.
             windows_disagree = bool(
                 changed
                 and morning_best_rmse != float("inf")
-                and morning_best[0] != best[0]
+                and _decay_windows_disagree(best[0], morning_best[0], decay_live)
             )
 
             calibration = {
@@ -3234,7 +3258,6 @@ class DiagnosticsEngine:
                 "recommendation_screen": (
                     "paired_diff_of_squared_residuals; base_t="
                     f"{BATTERY_RECOMMENDATION_MIN_T}"
-                    " + sqrt(2 ln m) selection penalty"
                     " + lag1 serial-correlation SE inflation;"
                     " NOT a calibrated p-value"
                 ),
@@ -3393,6 +3416,8 @@ class DiagnosticsEngine:
                     # would be" to "what release would be subtracted from
                     # prediction" — which matches the live model's
                     # observable effect on prediction error.
+                    if actual is None:
+                        continue
                     delta_release = (k_trace[idx] - baseline_trace[idx]) * (1 - decay_for_sweep)
                     residual_live = actual - expected
                     residual_alt = residual_live + delta_release
@@ -3441,6 +3466,7 @@ class DiagnosticsEngine:
             live_k_residuals: list[float] = [
                 actual - expected
                 for (_ir, _w, actual, expected, _ha, _hb, _tb, _sb) in sweep_tuples
+                if actual is not None
             ]
             live_k_sse = sum(r * r for r in live_k_residuals)
             live_k_rmse = (
@@ -4014,7 +4040,7 @@ class DiagnosticsEngine:
         *inferior* on the ``kasten_synthetic`` branch, where its fourth
         degree of freedom re-encodes ``cloud_coverage`` and the Erbs
         split trades a ~1 % constant bias for a ``kT``-dependent one (see
-        CLAUDE.md > Solar Model > 4D shadow learner).  Since supplying
+        .claude/rules/solar-model.md > 4D shadow learner).  Since supplying
         DNI/DHI is never a requirement, that branch is permanent — so
         the only question a per-install gate has to answer is which
         branch *this* install is on.
@@ -4704,6 +4730,7 @@ class DiagnosticsEngine:
                 not entry.get("auxiliary_active", False)
                 and float(entry.get("guest_impact_kwh") or 0.0) <= 0.0
                 and not entry.get("solar_dominant_entities")
+                and not house_marked_invalid(entry)
             ):
                 unit_modes = entry.get("unit_modes") or {}
                 if not any(m in _COOLING_MODES for m in unit_modes.values()):
@@ -5227,7 +5254,7 @@ class DiagnosticsEngine:
                 # which would add them: p10 would collapse to 0 (clamped to
                 # the floor) for any unit that cycles off in dark hours, and
                 # the p10 / median ratio guard would stop meaning anything.
-                if sid not in unit_breakdown:
+                if sid not in unit_breakdown or unit_marked_invalid(entry, sid):
                     continue
                 # 20–80 % aux hours pull dark-hour actuals down and
                 # would set the noise floor low (#1087).
@@ -5285,7 +5312,9 @@ class DiagnosticsEngine:
             if median > 0.0 and p10 > PER_UNIT_MIN_BASE_MAX_P10_MEDIAN_RATIO * median:
                 unit_report["status"] = "rejected_constant_load"
                 unit_report["p10_over_median"] = round(p10 / median, 3)
-                _LOGGER.warning(
+                # Not a warning: true of every constant load, such as a heating
+                # cable, at every startup, and there is nothing to do about it.
+                _LOGGER.info(
                     "Per-unit min-base calibration rejected for %s: "
                     "p10=%.3f kWh is %.0f%% of median=%.3f — distribution "
                     "suggests an always-on load, not a modulating heat pump. "
@@ -5300,7 +5329,7 @@ class DiagnosticsEngine:
             # Absolute ceiling (safety net behind the ratio-guard).
             if p10 > PER_UNIT_MIN_BASE_CEILING:
                 unit_report["status"] = "rejected_above_ceiling"
-                _LOGGER.warning(
+                _LOGGER.info(
                     "Per-unit min-base calibration rejected for %s: p10=%.3f kWh "
                     "exceeds ceiling %.3f — keeping %s.",
                     sid, p10, PER_UNIT_MIN_BASE_CEILING,
@@ -5394,7 +5423,7 @@ class DiagnosticsEngine:
                 continue
             # Same gates as base learning: aux active, guest impact,
             # cooling-mode hours all excluded.
-            if entry.get("auxiliary_active", False):
+            if entry.get("auxiliary_active", False) or house_marked_invalid(entry):
                 continue
             try:
                 if float(entry.get("guest_impact_kwh") or 0.0) > 0.0:
@@ -5976,6 +6005,8 @@ class DiagnosticsEngine:
             solar_wasted = entry.get("solar_wasted_kwh", 0.0)
             if temp is None or actual is None or expected_3d is None or solar_eff is None:
                 continue
+            if house_marked_invalid(entry):
+                continue
             if not (shoulder_lo <= float(temp) <= shoulder_hi):
                 continue
 
@@ -6070,6 +6101,8 @@ class DiagnosticsEngine:
                 expected_3d = entry.get("expected_kwh")
                 solar_wasted = entry.get("solar_wasted_kwh", 0.0)
                 if temp is None or actual is None or expected_3d is None:
+                    continue
+                if house_marked_invalid(entry):
                     continue
                 if not (shoulder_lo <= float(temp) <= shoulder_hi):
                     continue

@@ -29,7 +29,6 @@ primary: "Heating: 🎯 Forecast | ✅ Actual | 📊 Deviation"
 secondary: >
   {# --- FETCH DATA --- #} 
   {% set actual_today = states('sensor.heating_analytics_energy_consumption_today') | float(0) %} 
-  {% set expected_so_far = states('sensor.heating_analytics_expected_consumption_so_far_today') | float(0) %}
 
   {# Daily Forecasts #} 
   {% set forecast = states('sensor.heating_analytics_forecast_today') | float(0) %} 
@@ -40,7 +39,8 @@ secondary: >
   {% set current_wind = states('sensor.heating_analytics_effective_wind') | float(0) %}
 
   {# --- CALCULATIONS --- #} 
-  {% set diff_now = actual_today - expected_so_far %} 
+  {# Without guest units, like the percentage #}
+  {% set diff_now = state_attr('sensor.heating_analytics_deviation', 'deviation_current_kwh') | float(0) %} 
   {% set deviation_pct = states('sensor.heating_analytics_deviation') | float(0) %}
 
   {# Wind Thresholds #} 

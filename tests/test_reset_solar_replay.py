@@ -17,6 +17,7 @@ Verifies that ``async_reset_solar_learning_data(replay_from_history=True)``:
 Pure-reset path (no replay) is also asserted to still return the
 contract dict so the new SupportsResponse.ONLY contract holds.
 """
+import types
 from unittest.mock import MagicMock, AsyncMock
 
 import pytest
@@ -74,6 +75,9 @@ def _reset_coord(hourly_log, *, energy_sensors=("sensor.heater1",)):
         mpc_managed_sensor=None,
     )
     bind_inertia_axis(coord)
+    coord._reset_solar_learning = types.MethodType(
+        HeatingDataCoordinator._reset_solar_learning, coord
+    )
     return coord
 
 

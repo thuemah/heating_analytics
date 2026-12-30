@@ -18,6 +18,7 @@ from .const import (
     MODE_DHW,
 )
 from .coordinator import HeatingDataCoordinator
+from .helpers import unit_unique_ids
 
 
 async def async_setup_entry(
@@ -56,7 +57,7 @@ class HeatingAnalyticsModeSelect(CoordinatorEntity, SelectEntity):
         self._source_entity_id = source_entity_id
 
         # Unique ID based on the integration entry and the source entity
-        self._attr_unique_id = f"{coordinator.entry.entry_id}_{source_entity_id}_mode"
+        self._attr_unique_id = unit_unique_ids(coordinator.entry.entry_id, source_entity_id)["mode"]
 
         # Name derived from source entity
         # We try to get the friendly name of the source entity

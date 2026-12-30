@@ -54,7 +54,6 @@ def _build_mock_solar_calc():
     mock = MagicMock()
     mock.calculate_unit_coefficient = MagicMock(return_value={"s": 0.0, "e": 0.0, "w": 0.0})
     mock.calculate_unit_solar_impact = MagicMock(return_value=0.0)
-    mock.apply_correction = MagicMock(side_effect=lambda base, impact, mode: base)
     return mock
 
 

@@ -3,24 +3,20 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import date, timedelta
+from datetime import datetime
 
 from homeassistant.components.sensor import (
-    SensorEntity,
     SensorDeviceClass,
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfEnergy, PERCENTAGE, UnitOfTemperature, EntityCategory, UnitOfSpeed
+from homeassistant.const import UnitOfEnergy, PERCENTAGE, UnitOfTemperature, EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     DOMAIN,
-    ATTR_EFFICIENCY,
     ATTR_PREDICTED,
-    ATTR_SOLAR_PREDICTED,
     ATTR_DEVIATION,
     ATTR_TDD,
     ATTR_TDD_SO_FAR,
@@ -34,19 +30,15 @@ from .const import (
     ATTR_ENERGY_TODAY,
     ATTR_EXPECTED_TODAY,
     ATTR_TDD_DAILY_STABLE,
-    ATTR_TEMP_LAST_YEAR_DAY,
-    ATTR_TEMP_LAST_YEAR_WEEK,
-    ATTR_TEMP_LAST_YEAR_MONTH,
     ATTR_TEMP_FORECAST_TODAY,
     ATTR_TEMP_ACTUAL_TODAY,
-    ATTR_TEMP_ACTUAL_WEEK,
-    ATTR_TEMP_ACTUAL_MONTH,
     ATTR_MIDNIGHT_FORECAST,
     ATTR_MIDNIGHT_UNIT_ESTIMATES,
     ATTR_MIDNIGHT_UNIT_MODES,
     ATTR_FORECAST_UNCERTAINTY,
     ATTR_DEVIATION_BREAKDOWN,
-    ATTR_WIND_ACTUAL_TODAY,
+    DEVIATION_FLAG_CLEAR_RATIO,
+    DEVIATION_MIN_KWH,
 
     # TDD Stats
     ATTR_TDD_YESTERDAY,
@@ -61,21 +53,16 @@ from .const import (
 
     SENSOR_EFFICIENCY,
     SENSOR_WEATHER_PLAN_TODAY,
-    SENSOR_DEVIATION,
     SENSOR_EFFECTIVE_WIND,
     SENSOR_CORRELATION_DATA,
     SENSOR_LAST_HOUR_ACTUAL,
     SENSOR_LAST_HOUR_EXPECTED,
     SENSOR_LAST_HOUR_DEVIATION,
-    SENSOR_POTENTIAL_SAVINGS,
     SENSOR_ENERGY_TODAY,
     SENSOR_ENERGY_BASELINE_TODAY,
     SENSOR_ENERGY_ESTIMATE_TODAY,
     SENSOR_FORECAST_DETAILS,
     # New Consolidated Sensors
-    SENSOR_MODEL_COMPARISON_DAY,
-    SENSOR_MODEL_COMPARISON_WEEK,
-    SENSOR_MODEL_COMPARISON_MONTH,
     SENSOR_WEEK_AHEAD_FORECAST,
     SENSOR_PERIOD_COMPARISON,
     SENSOR_THERMAL_STATE,
@@ -85,32 +72,13 @@ from .const import (
     # Forecast Attributes
     ATTR_FORECAST_DETAILS,
     KEY_FORECAST_ACCURACY_INTERNAL,
-    ATTR_DAILY_FORECAST,
     ATTR_WEEKLY_SUMMARY,
-    ATTR_AVG_TEMP_FORECAST,
     ATTR_AVG_WIND_FORECAST,
-    ATTR_COLDEST_DAY,
-    ATTR_WARMEST_DAY,
-    ATTR_TYPICAL_WEEK_KWH,
-    ATTR_VS_TYPICAL_KWH,
-    ATTR_VS_TYPICAL_PCT,
-    ATTR_PEAK_DAY,
-    ATTR_LIGHTEST_DAY,
-    ATTR_WEEK_START_DATE,
-    ATTR_WEEK_END_DATE,
     ATTR_FORECAST_BLEND_CONFIG,
     ATTR_FORECAST_ACCURACY_BY_SOURCE,
 
-    # Wind attributes
-    ATTR_WIND_LAST_YEAR_DAY,
-    ATTR_WIND_LAST_YEAR_WEEK,
-    ATTR_WIND_LAST_YEAR_MONTH,
-    ATTR_WIND_ACTUAL_WEEK,
-    ATTR_WIND_ACTUAL_MONTH,
-    ATTR_SOLAR_FACTOR,
     ATTR_SOLAR_IMPACT,
     ATTR_SOLAR_POTENTIAL,
-    ATTR_SOLAR_GAIN_NOW,
     ATTR_RECOMMENDATION_STATE,
 
     # Mode constants
@@ -119,10 +87,8 @@ from .const import (
     MODE_COOLING,
     MODE_GUEST_HEATING,
     MODE_GUEST_COOLING,
+    GUEST_MODES,
 
-    WIND_UNIT_KMH,
-    WIND_UNIT_KNOTS,
-    WIND_UNIT_MS,
     convert_from_ms,
     CONF_SECONDARY_WEATHER_ENTITY,
     ENERGY_GUARD_THRESHOLD,
@@ -137,7 +103,7 @@ from .const import (
     LEARNING_BUFFER_THRESHOLD,
     SOLAR_DEAD_ZONE_THRESHOLD,
 )
-from .helpers import convert_speed_to_ms
+from .helpers import convert_speed_to_ms, unit_unique_ids
 from .coordinator import HeatingDataCoordinator
 # Explanation module import
 from .explanation import ExplanationFormatter
@@ -200,6 +166,29 @@ async def async_setup_entry(
 
 # HeatingAnalyticsBaseSensor moved to .sensors.base
 
+class HeatingDailyTotalSensor(HeatingAnalyticsBaseSensor):
+    """Base for energy sums that restart at local midnight.
+
+    Long-term statistics subtract every drop of a ``total`` sensor unless
+    ``last_reset`` changes, so without it the midnight restart cancels the
+    whole day.  With it, a fall during the day is subtracted and the rise back
+    is added, so nothing counts twice.  ``total_increasing`` reads a fall of
+    more than 10 % as a restart and would count the whole value again.
+
+    ``last_reset`` follows the clock, not the coordinator's day processing.
+    It must never change after the value does: a drop under the old
+    ``last_reset`` is subtracted for good, while an old value under a new
+    ``last_reset`` corrects itself at the next state.
+    """
+
+    _attr_state_class = SensorStateClass.TOTAL
+
+    @property
+    def last_reset(self) -> datetime:
+        """Return the start of the current local day."""
+        return dt_util.start_of_local_day()
+
+
 class HeatingEnergyTodaySensor(HeatingAnalyticsBaseSensor):
     """Sensor for Actual Energy Consumption Today."""
 
@@ -256,7 +245,7 @@ class HeatingEnergyTodaySensor(HeatingAnalyticsBaseSensor):
         return f"{self.entry.entry_id}_energy_today"
 
 
-class HeatingExpectedEnergyTodaySensor(HeatingAnalyticsBaseSensor):
+class HeatingExpectedEnergyTodaySensor(HeatingDailyTotalSensor):
     """Sensor for Energy Baseline Today.
 
     Model expectation based on actual weather conditions.
@@ -265,7 +254,6 @@ class HeatingExpectedEnergyTodaySensor(HeatingAnalyticsBaseSensor):
 
     _attr_name = SENSOR_ENERGY_BASELINE_TODAY
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
-    _attr_state_class = SensorStateClass.TOTAL
     _attr_device_class = SensorDeviceClass.ENERGY
     _attr_icon = "mdi:chart-bell-curve"
 
@@ -621,7 +609,6 @@ class HeatingForecastTodaySensor(HeatingAnalyticsBaseSensor):
 
         # Create user-friendly explanation
         if forecast_val > 0:
-            margin_pct = (margin / forecast_val) * 100 if forecast_val > 0 else 0
             if confidence_level == "high":
                 summary = f"Today's forecast: {forecast_val:.1f} kWh (High confidence - typically within ±{p50_error:.1f} kWh). {weather_context}"
             elif confidence_level == "medium":
@@ -758,25 +745,34 @@ class HeatingDeviationSensor(HeatingAnalyticsBaseSensor):
         actual = self.coordinator.data.get(ATTR_ENERGY_TODAY, 0.0)
         expected = self.coordinator.data.get(ATTR_EXPECTED_TODAY, 0.0)
 
-        # Calculate current deviation (actual vs expected so far)
+        guest_impact = self.coordinator.data.get("accumulated_guest_impact_kwh", 0.0)
+        guest_expected = self.coordinator.data.get("accumulated_guest_expected_kwh", 0.0)
+
+        # Calculate current deviation (actual vs expected so far), without guests
+        house_expected = expected - guest_expected
+        deviation_current = (actual - guest_impact) - house_expected
         deviation_current_pct = 0.0
-        if expected > ENERGY_GUARD_THRESHOLD:
-            deviation_current_pct = ((actual - expected) / expected) * 100
+        if house_expected > ENERGY_GUARD_THRESHOLD:
+            deviation_current_pct = (deviation_current / house_expected) * 100
 
         breakdown = self.coordinator.data.get(ATTR_DEVIATION_BREAKDOWN, [])
         plan_revision = self.coordinator.data.get("plan_revision_impact", {})
-        weather_adjusted = self.coordinator.data.get("weather_adjusted_deviation", {})
 
         # Identify top contributor for explanation
         # breakdown is already sorted by abs(deviation), so the first one is the biggest contributor
-        top_contributor = breakdown[0] if breakdown else None
-
-        guest_impact = self.coordinator.data.get("accumulated_guest_impact_kwh", 0.0)
+        # to a deviation that leaves guest units out
+        top_contributor = next(
+            (
+                x for x in breakdown
+                if self.coordinator.get_unit_mode(x.get("entity_id")) not in GUEST_MODES
+            ),
+            None,
+        )
 
         # Format Summary using Explanation Module
         formatter = ExplanationFormatter()
         actionable_summary = formatter.format_behavioral_deviation(
-            deviation_kwh=(actual - expected),
+            deviation_kwh=deviation_current,
             deviation_pct=deviation_current_pct,
             top_contributor=top_contributor,
             weather_impact=plan_revision,
@@ -792,13 +788,16 @@ class HeatingDeviationSensor(HeatingAnalyticsBaseSensor):
             "current_usage_kwh": round(actual, 1),
             "model_expected_sofar_kwh": round(expected, 1),
             "thermodynamic_gross_today_kwh": self.coordinator.data.get("thermodynamic_gross_today_kwh", 0.0),
-            "deviation_current_kwh": round(actual - expected, 1),
+            "deviation_current_kwh": round(deviation_current, 1),
             "deviation_current_pct": round(deviation_current_pct, 1),
 
             # End-of-day projections
             "end_of_day_forecast_kwh": round(forecast, 1),  # Coordinator's EOD forecast
             "model_prediction_kwh": round(midnight_forecast, 1),  # Frozen midnight budget (stable dagsbudsjett)
-            "deviation_projected_kwh": round(forecast - predicted, 1),
+            "deviation_projected_kwh": round(
+                forecast - predicted
+                - self.coordinator.data.get("guest_projected_deviation_kwh", 0.0), 1
+            ),
 
             # Thermodynamic Projection (Model on Actuals So Far + Live Forecast)
             "thermodynamic_projection_kwh": self.coordinator.data.get("thermodynamic_projection_kwh", 0.0),
@@ -821,9 +820,10 @@ class HeatingDeviationSensor(HeatingAnalyticsBaseSensor):
             # the last-hour sensors, which describe a different span than
             # this label covers.
             "thermal_regime": self.coordinator.thermal_regime,
-            "accumulated_guest_impact_kwh": self.coordinator.data.get(
-                "accumulated_guest_impact_kwh", 0.0
-            ),
+            # deviation_current_kwh = (current_usage - guest impact)
+            #                         - (model_expected_sofar - guest expected)
+            "accumulated_guest_impact_kwh": guest_impact,
+            "accumulated_guest_expected_kwh": guest_expected,
             "accumulated_aux_impact_kwh": self.coordinator.data.get(
                 "accumulated_aux_impact_kwh", 0.0
             ),
@@ -835,19 +835,35 @@ class HeatingDeviationSensor(HeatingAnalyticsBaseSensor):
         # Separate tracked units from guest units
         tracked_units = []
         guest_units = []
+        off_units = []
 
         for item in breakdown:
             entity_id = item.get("entity_id")
             unit_mode = self.coordinator.get_unit_mode(entity_id)
 
-            # Skip OFF units completely from the contributor list
+            # What a unit used in guest mode, also when it has left that mode
+            # since; its score and flag describe its other hours then.
+            if unit_mode in GUEST_MODES or item.get("guest_kwh", 0.0) > 0.0:
+                guest_item = {**item, "deviation": item.get("guest_deviation", item["deviation"])}
+                if unit_mode not in GUEST_MODES:
+                    guest_item.update(
+                        unusual=None, deviation_score=None, deviation_threshold=None
+                    )
+                guest_units.append(guest_item)
+
+            # An Off unit is not expected to use anything, and its use counts
+            # in the deviation: listed on its own when it is more than standby
+            # draw (0.2 kWh is 8 W all day).
             if unit_mode == MODE_OFF:
+                if item.get("actual", 0.0) >= DEVIATION_MIN_KWH:
+                    off_units.append(item)
                 continue
 
-            if unit_mode in (MODE_GUEST_HEATING, MODE_GUEST_COOLING):
-                guest_units.append(item)
-            else:
+            if unit_mode not in GUEST_MODES:
                 tracked_units.append(item)
+
+        guest_units.sort(key=lambda x: x.get("guest_kwh", 0.0), reverse=True)
+        off_units.sort(key=lambda x: x["actual"], reverse=True)
 
         # Separate tracked units by positive/negative deviation
         above_expected = [x for x in tracked_units if x.get("deviation", 0.0) > 0.0]
@@ -861,15 +877,23 @@ class HeatingDeviationSensor(HeatingAnalyticsBaseSensor):
                 "confidence": item["confidence"],
             }
 
-            unusual = item.get("unusual", False)
-            if unusual:
+            # Present without the flag as well, so an automation can compare
+            # them with a margin of its own.
+            dev_score = item.get("deviation_score")
+            dev_thresh = item.get("deviation_threshold")
+            if dev_score is not None:
+                contributor["sensitivity_score"] = round(dev_score, 3)
+            if dev_thresh is not None:
+                contributor["sensitivity_threshold"] = round(dev_thresh, 3)
+            if item.get("unusual"):
                 contributor["unusual"] = True
-                dev_score = item.get("deviation_score")
-                dev_thresh = item.get("deviation_threshold")
-                if dev_score is not None:
-                    contributor["sensitivity_score"] = round(dev_score, 3)
-                    contributor["sensitivity_threshold"] = round(dev_thresh, 3)
-                    contributor["unusual_reason"] = f"Score {dev_score:.3f} > {dev_thresh:.3f}"
+                if dev_score is not None and dev_thresh is not None:
+                    contributor["unusual_reason"] = (
+                        f"Score {dev_score:.3f} > {dev_thresh:.3f}"
+                        if dev_score > dev_thresh else
+                        f"Score {dev_score:.3f}, clears below "
+                        f"{DEVIATION_FLAG_CLEAR_RATIO * dev_thresh:.3f}"
+                    )
 
             return contributor
 
@@ -883,7 +907,14 @@ class HeatingDeviationSensor(HeatingAnalyticsBaseSensor):
         # Guest units in separate section (not part of tracked deviations)
         if guest_units:
             contributors_dict["guest_units"] = [
-                format_contributor(item) for item in guest_units[:3]
+                {**format_contributor(item), "energy_kwh": item.get("guest_kwh", 0.0)}
+                for item in guest_units[:3]
+            ]
+
+        if off_units:
+            contributors_dict["off_units"] = [
+                {**format_contributor(item), "energy_kwh": item["actual"]}
+                for item in off_units[:3]
             ]
 
         if below_expected:
@@ -892,6 +923,11 @@ class HeatingDeviationSensor(HeatingAnalyticsBaseSensor):
             ]
 
         attributes["contributors"] = contributors_dict
+
+        # Every flagged unit, by direction, for automations: the contributor
+        # lists stop at three.
+        attributes["unusual_above"] = [x["name"] for x in above_expected if x.get("unusual")]
+        attributes["unusual_below"] = [x["name"] for x in below_expected if x.get("unusual")]
 
 
 
@@ -1234,6 +1270,7 @@ class HeatingLastHourDeviationSensor(HeatingAnalyticsBaseSensor):
         last_hour_solar_impact = 0.0
         last_hour_aux_impact = 0.0
         last_hour_guest_impact = 0.0
+        last_hour_guest_expected = 0.0
         last_hour_solar_heating_offset = 0.0
         last_hour_solar_cooling_load = 0.0
         last_hour_timestamp = None
@@ -1246,6 +1283,7 @@ class HeatingLastHourDeviationSensor(HeatingAnalyticsBaseSensor):
             last_hour_solar_cooling_load = last_entry.get("solar_cooling_applied_kwh", 0.0)
             last_hour_aux_impact = last_entry.get("aux_impact_kwh", 0.0)
             last_hour_guest_impact = last_entry.get("guest_impact_kwh", 0.0)
+            last_hour_guest_expected = last_entry.get("guest_expected_kwh", 0.0)
             last_hour_timestamp = last_entry.get("timestamp")
 
         attrs = {
@@ -1257,6 +1295,7 @@ class HeatingLastHourDeviationSensor(HeatingAnalyticsBaseSensor):
             "last_hour_solar_cooling_load_kwh": round(last_hour_solar_cooling_load, 3),
             "last_hour_aux_impact_kwh": round(last_hour_aux_impact, 3),
             "last_hour_guest_impact_kwh": round(last_hour_guest_impact, 3),
+            "last_hour_guest_expected_kwh": round(last_hour_guest_expected, 3),
             "last_hour_timestamp": last_hour_timestamp,
             "last_hour_expected_kwh": self.coordinator.data.get(ATTR_LAST_HOUR_EXPECTED, 0.0),
             "last_hour_actual_kwh": self.coordinator.data.get(ATTR_LAST_HOUR_ACTUAL, 0.0),
@@ -1302,12 +1341,11 @@ class HeatingLastHourDeviationSensor(HeatingAnalyticsBaseSensor):
     def unique_id(self) -> str:
         return f"{self.entry.entry_id}_last_hour_deviation"
 
-class HeatingPotentialSavingsSensor(HeatingAnalyticsBaseSensor):
+class HeatingPotentialSavingsSensor(HeatingDailyTotalSensor):
     """Sensor for Potential Savings (Auxiliary Heating)."""
 
     _attr_name = "AUX Savings Today"
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
-    _attr_state_class = SensorStateClass.TOTAL
     _attr_device_class = SensorDeviceClass.ENERGY
     _attr_icon = "mdi:piggy-bank"
 
@@ -1372,7 +1410,6 @@ class HeatingPotentialSavingsSensor(HeatingAnalyticsBaseSensor):
             # This ensures the list aligns with 'current_savings_rate_kw' even when Passive.
             pot_stats = potential_breakdown.get(entity_id, {})
 
-            raw_demand_kw = pot_stats.get("raw_aux_kwh", 0.0) # Rate in kW (Potential)
             applied_kw = pot_stats.get("aux_reduction_kwh", 0.0) # Rate in kW (Potential)
             overflow_kw = pot_stats.get("overflow_kwh", 0.0) # Rate in kW (Potential)
             clamped = pot_stats.get("clamped", False)
@@ -1383,7 +1420,6 @@ class HeatingPotentialSavingsSensor(HeatingAnalyticsBaseSensor):
 
             allocation_kwh = hist_data.get("allocated", 0.0) + curr_data.get("allocated", 0.0)
             overflow_kwh = hist_data.get("overflow", 0.0) + curr_data.get("overflow", 0.0)
-            raw_demand_accum_kwh = allocation_kwh + overflow_kwh
 
             # Calculate Mean Power (kW) from accumulated Energy (kWh) - For Current Hour context
             # Note: mean_allocated_kw logic here is still based on current hour fraction for consistency with "live" feel
@@ -1471,11 +1507,10 @@ class HeatingPotentialSavingsSensor(HeatingAnalyticsBaseSensor):
     def unique_id(self) -> str:
         return f"{self.entry.entry_id}_potential_savings"
 
-class HeatingDeviceDailySensor(HeatingAnalyticsBaseSensor):
+class HeatingDeviceDailySensor(HeatingDailyTotalSensor):
     """Sensor for individual device daily consumption."""
 
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
-    _attr_state_class = SensorStateClass.TOTAL
     _attr_device_class = SensorDeviceClass.ENERGY
     _attr_icon = "mdi:flash-outline"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -1487,7 +1522,7 @@ class HeatingDeviceDailySensor(HeatingAnalyticsBaseSensor):
         state = self.coordinator.hass.states.get(source_entity_id)
         friendly_name = state.name if state else source_entity_id
         self._attr_name = f"{friendly_name} Daily"
-        self._attr_unique_id = f"{entry.entry_id}_daily_{source_entity_id}"
+        self._attr_unique_id = unit_unique_ids(entry.entry_id, source_entity_id)["daily"]
 
         # State for throttling
         self._last_reported_power = 0.0
@@ -1738,7 +1773,7 @@ class HeatingDeviceLifetimeSensor(HeatingAnalyticsBaseSensor):
         state = self.coordinator.hass.states.get(source_entity_id)
         friendly_name = state.name if state else source_entity_id
         self._attr_name = f"{friendly_name} Lifetime"
-        self._attr_unique_id = f"{entry.entry_id}_lifetime_{source_entity_id}"
+        self._attr_unique_id = unit_unique_ids(entry.entry_id, source_entity_id)["lifetime"]
         self._last_reported_value = 0.0
 
     @property

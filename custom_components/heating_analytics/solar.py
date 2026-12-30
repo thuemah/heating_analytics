@@ -20,7 +20,6 @@ from .const import (
     DEFAULT_SOLAR_COEFF_COOLING,
     DEFAULT_SOLAR_MIN_TRANSMITTANCE,
     SCREEN_DIRECT_TRANSMITTANCE,
-    ENERGY_GUARD_THRESHOLD,
     MODE_HEATING,
     MODE_COOLING,
     MODE_OFF,
@@ -417,7 +416,7 @@ def reconstruct_hour_inputs(
 def _kasten_cloud_attenuation(cloud_coverage_pct: float) -> float:
     """Kasten & Czeplak (1980) cloud-factor: 1 - 0.75 * (N/8)^3.4.
 
-    Single source for the Kasten exponent 3.4 — see CLAUDE.md > Solar Model
+    Single source for the Kasten exponent 3.4 — see .claude/rules/solar-model.md
     for why this specific exponent is invariant.
     """
     cloud_frac = max(0.0, min(1.0, cloud_coverage_pct / 100.0))
@@ -1006,21 +1005,6 @@ class SolarCalculator:
             "e": default_scalar * max(0.0, math.sin(az_rad)),
             "w": default_scalar * max(0.0, -math.sin(az_rad)),
         }
-
-    def apply_correction(self, base_kwh: float, solar_impact: float, val: str | float) -> float:
-        """Apply solar correction to predicted energy.
-
-        Args:
-            base_kwh: Base energy prediction.
-            solar_impact: Solar impact to apply.
-            val: Either mode (str) or temperature (float). If temp, mode is derived.
-
-        - Heating: Solar gain reduces heating need (subtract).
-        - Cooling: Solar gain increases cooling load (add).
-        - Result is clamped to 0.0.
-        """
-        _, _, final_net = self.calculate_saturation(base_kwh, solar_impact, val)
-        return final_net
 
     def calculate_saturation(self, net_demand: float, solar_potential: float, val: str | float) -> tuple[float, float, float]:
         """Calculate solar saturation (applied vs wasted).

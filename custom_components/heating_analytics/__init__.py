@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 from datetime import timedelta
+from functools import partial
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
@@ -15,6 +16,8 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, HEAT_SOURCE_AUTO, HEAT_SOURCE_USER_TYPES
 from .coordinator import HeatingDataCoordinator
+from .repairs import async_delete_sensor_issues
+from .sensor_rename import async_follow_sensor_renames
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -41,6 +44,8 @@ SERVICE_CALIBRATE_WIND_THRESHOLDS = "calibrate_wind_thresholds"
 SERVICE_CALIBRATE_BALANCE_POINT = "calibrate_balance_point"
 SERVICE_CLASSIFY_HEAT_SOURCES = "classify_heat_sources"
 SERVICE_SET_HEAT_SOURCE_TYPE = "set_heat_source_type"
+SERVICE_MARK_INVALID_PERIOD = "mark_invalid_period"
+SERVICE_REMOVE_INVALID_PERIOD = "remove_invalid_period"
 SERVICE_CALIBRATE_UNIT_THRESHOLDS = "calibrate_unit_thresholds"
 SERVICE_DIAGNOSE_MODEL = "diagnose_model"
 SERVICE_DIAGNOSE_SOLAR = "diagnose_solar"
@@ -57,7 +62,7 @@ SERVICE_SET_TOBIT_LIVE_ENTITIES = "set_tobit_live_entities"
 SERVICE_RESET_TOBIT_LIVE_STATE = "reset_tobit_live_state"
 SERVICE_SCHEMA_CALIBRATE_INERTIA = vol.Schema({
     vol.Optional("entity_id"): cv.entity_id,
-    vol.Optional("days", default=30): vol.All(vol.Coerce(int), vol.Range(min=1, max=90)),
+    vol.Optional("days", default=30): vol.All(vol.Coerce(int), vol.Range(min=1, max=730)),
     vol.Optional("centered_energy_average", default=False): cv.boolean,
     vol.Optional("test_asymmetric", default=False): cv.boolean,
     vol.Optional("test_delta_t_scaling", default=False): cv.boolean,
@@ -66,7 +71,7 @@ SERVICE_SCHEMA_CALIBRATE_INERTIA = vol.Schema({
 
 SERVICE_SCHEMA_CALIBRATE_WIND = vol.Schema({
     vol.Optional("entity_id"): cv.entity_id,
-    vol.Optional("days", default=60): vol.All(vol.Coerce(int), vol.Range(min=1, max=180)),
+    vol.Optional("days", default=60): vol.All(vol.Coerce(int), vol.Range(min=1, max=730)),
 })
 
 SERVICE_SCHEMA_CALIBRATE_BALANCE_POINT = vol.Schema({
@@ -81,6 +86,21 @@ SERVICE_SCHEMA_SET_HEAT_SOURCE_TYPE = vol.Schema({
     vol.Optional("entity_id"): cv.entity_id,
     vol.Required("unit_entity_id"): cv.entity_id,
     vol.Required("heat_source_type"): vol.In((HEAT_SOURCE_AUTO,) + HEAT_SOURCE_USER_TYPES),
+})
+
+SERVICE_SCHEMA_MARK_INVALID_PERIOD = vol.Schema({
+    vol.Optional("entity_id"): cv.entity_id,
+    vol.Required("unit_entity_id"): cv.entity_id,
+    vol.Required("start"): cv.datetime,
+    vol.Optional("end"): cv.datetime,
+    vol.Optional("note"): cv.string,
+})
+
+SERVICE_SCHEMA_REMOVE_INVALID_PERIOD = vol.Schema({
+    vol.Optional("entity_id"): cv.entity_id,
+    vol.Required("unit_entity_id"): cv.entity_id,
+    vol.Optional("start"): cv.datetime,
+    vol.Optional("end"): cv.datetime,
 })
 
 SERVICE_SCHEMA_CALIBRATE_UNIT_THRESHOLDS = vol.Schema({
@@ -290,7 +310,17 @@ SERVICE_SCHEMA_GET_FORECAST = vol.Schema({
 
 SERVICE_SCHEMA_DIAGNOSE = vol.Schema({
     vol.Optional("entity_id"): cv.entity_id,
+    vol.Optional("days", default=30): vol.All(vol.Coerce(int), vol.Range(min=1, max=730)),
+})
+
+SERVICE_SCHEMA_DIAGNOSE_SOLAR = vol.Schema({
+    vol.Optional("entity_id"): cv.entity_id,
     vol.Optional("days", default=30): vol.All(vol.Coerce(int), vol.Range(min=1, max=365)),
+    vol.Optional("apply_battery_decay", default=False): bool,
+})
+
+SERVICE_SCHEMA_EXIT_COOLDOWN = vol.Schema({
+    vol.Optional("entity_id"): cv.entity_id,
 })
 
 def _get_coordinators(hass: HomeAssistant) -> list[HeatingDataCoordinator]:
@@ -416,6 +446,1024 @@ def _build_human_readable_forecast(hass: HomeAssistant, hours: list[dict]) -> di
     return {"forecast_summary": summary, "forecast": compact}
 
 
+async def handle_import_csv(hass: HomeAssistant, call: ServiceCall):
+    """Handle the CSV import service call."""
+    entity_id = call.data.get("entity_id")
+    file_path = call.data.get("file_path")
+    mapping = call.data.get("column_mapping")
+    update_model = call.data.get("update_model", True)
+
+    _LOGGER.info(f"Service called to import CSV from {file_path} (Update Model: {update_model})")
+
+    coord = _get_target_coordinator(hass, entity_id)
+    await coord.import_csv_data(file_path, mapping, update_model)
+
+
+async def handle_export_csv(hass: HomeAssistant, call: ServiceCall):
+    """Handle the CSV export service call."""
+    entity_id = call.data.get("entity_id")
+    file_path = call.data.get("file_path")
+    export_type = call.data.get("export_type")
+
+    _LOGGER.info(f"Service called to export CSV ({export_type}) to {file_path}")
+
+    coord = _get_target_coordinator(hass, entity_id)
+    await coord.export_csv_data(file_path, export_type)
+
+
+async def handle_reset_learning(hass: HomeAssistant, call: ServiceCall):
+    """Handle the reset learning data service call."""
+    entity_id = call.data.get("entity_id")
+    coord = _get_target_coordinator(hass, entity_id)
+    _LOGGER.info("Service called to reset learning data (coordinator: %s).", coord.entry.entry_id)
+    await coord.async_reset_learning_data()
+
+
+async def handle_reset_unit_learning(hass: HomeAssistant, call: ServiceCall):
+    """Handle the reset unit learning data service call."""
+    entity_id = call.data.get("entity_id")
+    _LOGGER.info(f"Service called to reset learning data for {entity_id}")
+
+    for coord in _get_coordinators(hass):
+        await coord.async_reset_unit_learning_data(entity_id)
+
+
+async def handle_reset_forecast_accuracy(hass: HomeAssistant, call: ServiceCall):
+    """Handle the reset forecast accuracy service call."""
+    entity_id = call.data.get("entity_id")
+    coord = _get_target_coordinator(hass, entity_id)
+    _LOGGER.info("Service called to reset forecast accuracy (coordinator: %s).", coord.entry.entry_id)
+    await coord.async_reset_forecast_accuracy()
+
+
+async def handle_reset_solar_learning(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the reset solar learning service call."""
+    entity_id = call.data.get("entity_id")
+    unit_entity_id = call.data.get("unit_entity_id")
+    replay_from_history = call.data.get("replay_from_history", False)
+    days_back = call.data.get("days_back")
+
+    coord = _get_target_coordinator(hass, entity_id)
+    scope = f"unit {unit_entity_id}" if unit_entity_id else "all units"
+    replay_suffix = (
+        f" + replay from history (days_back={days_back})"
+        if replay_from_history else ""
+    )
+    _LOGGER.info(
+        f"Service called: reset_solar_learning for {scope}{replay_suffix} "
+        f"(coordinator={coord.entry.entry_id})"
+    )
+    return await coord.async_reset_solar_learning_data(
+        unit_entity_id,
+        replay_from_history=replay_from_history,
+        days_back=days_back,
+    )
+
+
+async def handle_retrain_from_history(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the retrain from history service call."""
+    entity_id = call.data.get("entity_id")
+    days_back = call.data.get("days_back")
+    reset_first = call.data.get("reset_first", False)
+    experimental_cop_smear = call.data.get("experimental_cop_smear", False)
+    dry_run = call.data.get("dry_run", False)
+
+    coord = _get_target_coordinator(hass, entity_id)
+    _LOGGER.info(
+        f"Service called: retrain_from_history (days_back={days_back}, reset_first={reset_first}, "
+        f"experimental_cop_smear={experimental_cop_smear}, dry_run={dry_run}, "
+        f"coordinator={coord.entry.entry_id})"
+    )
+    return await coord.retrain_from_history(
+        days_back=days_back, reset_first=reset_first,
+        experimental_cop_smear=experimental_cop_smear,
+        dry_run=dry_run,
+    )
+
+
+# Targeted per-unit base coefficient retrain.  Default nudge (no reset);
+# dry_run exposes the would-be diff without writing.
+async def handle_retrain_unit_from_history(hass: HomeAssistant, call: ServiceCall) -> dict:
+    entity_id = call.data.get("entity_id")  # HA instance disambiguator
+    unit_entity_id = call.data["unit_entity_id"]  # energy sensor to retrain
+    reset_first = bool(call.data.get("reset_first", False))
+    dry_run = bool(call.data.get("dry_run", False))
+    days_back = call.data.get("days_back")
+    coord = _get_target_coordinator(hass, entity_id)
+    _LOGGER.info(
+        f"Service called: retrain_unit_from_history unit={unit_entity_id} "
+        f"reset_first={reset_first} dry_run={dry_run} days_back={days_back} "
+        f"(coordinator={coord.entry.entry_id})"
+    )
+    return await coord.retrain_unit_from_history(
+        entity_id=unit_entity_id,
+        reset_first=reset_first,
+        dry_run=dry_run,
+        days_back=days_back,
+    )
+
+
+async def handle_batch_fit_solar(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the batch-fit-solar service call.
+
+    On-demand periodic batch least-squares fit per (entity, mode)
+    regime over the modulating-regime hourly log.  Bridges the
+    mild-weather catch-22 where NLMS / inequality both produce zero
+    signal because expected base demand is near zero (e.g. west sun
+    peaks at the warmest part of the day).
+
+    ``days_back`` defaults to 30 at the service boundary (a fresh
+    fit shortly after a release should not absorb pre-upgrade data).
+    ``dry_run`` defaults to False; when True the service returns the
+    would-be coefficients without writing them.
+    """
+    entity_id = call.data.get("entity_id")
+    unit_entity_id = call.data.get("unit_entity_id")
+    # voluptuous defaults guarantee these keys exist post-schema.
+    days_back = call.data.get("days_back", 30)
+    dry_run = call.data.get("dry_run", False)
+    seed_live_window = call.data.get("seed_live_window", False)
+    coord = _get_target_coordinator(hass, entity_id)
+    scope = f"unit {unit_entity_id}" if unit_entity_id else "all units"
+    suffix_parts = [f"last {days_back}d"]
+    if dry_run:
+        suffix_parts.append("dry-run")
+    if seed_live_window:
+        suffix_parts.append("seed-live-window")
+    suffix = f" ({', '.join(suffix_parts)})"
+    _LOGGER.info(
+        f"Service called: batch_fit_solar for {scope}{suffix} "
+        f"(coordinator={coord.entry.entry_id})"
+    )
+    return await coord.async_batch_fit_solar(
+        entity_id=unit_entity_id,
+        days_back=days_back,
+        dry_run=dry_run,
+        seed_live_window=seed_live_window,
+    )
+
+
+async def handle_batch_fit_solar_4d(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the experimental 4D shadow batch-fit-solar service call.
+
+    Strict shadow: writes only to ``_solar_coefficients_4d_per_unit``.
+    No production read-path consumer yet.  Same gating + damping
+    semantics as the 3D path, but the per-row potential is the 4D
+    ``(s, e, w, diffuse)`` vector built from DNI/DHI via the
+    f41ffd8 hour-midpoint pipeline.
+    """
+    entity_id = call.data.get("entity_id")
+    unit_entity_id = call.data.get("unit_entity_id")
+    days_back = call.data.get("days_back", 30)
+    dry_run = call.data.get("dry_run", False)
+    seed_live_window = call.data.get("seed_live_window", False)
+    coord = _get_target_coordinator(hass, entity_id)
+    scope = f"unit {unit_entity_id}" if unit_entity_id else "all units"
+    suffix_parts = [f"last {days_back}d"]
+    if dry_run:
+        suffix_parts.append("dry-run")
+    if seed_live_window:
+        suffix_parts.append("seed-live-window")
+    suffix = f" ({', '.join(suffix_parts)})"
+    _LOGGER.info(
+        f"Service called: batch_fit_solar_4d for {scope}{suffix} "
+        f"(coordinator={coord.entry.entry_id})"
+    )
+    if seed_live_window:
+        _LOGGER.info(
+            "batch_fit_solar_4d: seed_live_window=True accepted but no-op "
+            "— there is no Stage-3 live Tobit window for the 4D shadow "
+            "learner yet; flag is reserved for future use."
+        )
+    result = await coord.async_on_full_log(
+        lambda: coord.learning.batch_fit_solar_coefficients_4d(
+            hourly_log=coord._hourly_log,
+            solar_coefficients_4d_per_unit=coord._solar_coefficients_4d_per_unit,
+            energy_sensors=coord.energy_sensors,
+            coordinator=coord,
+            entity_id_filter=unit_entity_id,
+            unit_min_base=coord._per_unit_min_base_thresholds or None,
+            screen_affected_entities=getattr(
+                coord, "_screen_affected_set", None
+            ),
+            days_back=days_back,
+            dry_run=dry_run,
+            seed_live_window=seed_live_window,
+        ),
+        days_back,
+    )
+    applied_count = 0
+    skipped_count = 0
+    for regimes in result.values():
+        if not isinstance(regimes, dict):
+            skipped_count += 1
+            continue
+        if "skip_reason" in regimes and "heating" not in regimes:
+            skipped_count += 1
+            continue
+        for regime_diag in regimes.values():
+            if not isinstance(regime_diag, dict):
+                continue
+            if regime_diag.get("applied"):
+                applied_count += 1
+            elif regime_diag.get("skip_reason"):
+                skipped_count += 1
+    if applied_count and not dry_run:
+        await coord._async_save_data(force=True)
+    response = {
+        "status": "ok",
+        "unit_entity_id": unit_entity_id,
+        "days_back": days_back,
+        "dry_run": dry_run,
+        "applied_count": applied_count,
+        "skipped_count": skipped_count,
+        "per_unit": result,
+    }
+    if seed_live_window:
+        response["seed_skip_reason"] = "no_live_window_4d"
+    return response
+
+
+# #1020: legacy auto-write helper, convergence loop, and stale-
+# state reconciliation removed.  The convergence loop existed to
+# bridge the coefficient-bias-self-suppression failure mode when
+# auto-writes from pass 1 fed batch_fit_solar_4d; with auto-write
+# gone there is nothing for the loop to converge against.
+# Coefficient refitting now happens only when the user explicitly
+# accepts a gate via ``apply_obstruction_gate`` and chooses to
+# follow up with ``batch_fit_solar_4d``.
+async def handle_fit_solar_obstruction(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the fit-solar-obstruction service call (#1020).
+
+    Per-entity per-facade direct-beam critical_elev fit.  The fit
+    no longer auto-writes — passing gates surface as
+    ``suggested_gates`` only, and the user accepts each
+    suggestion explicitly via ``apply_obstruction_gate``.  Default
+    flow runs three time-window passes (30 / 60 / 90 days) and
+    gates ``applicable`` on multi-window stability + physical
+    plausibility + a stricter SSE-improvement threshold.  When
+    ``days_back`` is explicitly provided the handler degrades to
+    a single-pass debug mode (no stability gate, intended for
+    ad-hoc inspection of a specific window).
+    """
+    from .const import OBSTRUCTION_STABILITY_WINDOWS
+
+    entity_id = call.data.get("entity_id")
+    unit_entity_id = call.data.get("unit_entity_id")
+    days_back = call.data.get("days_back")
+    include_cooling = call.data.get("include_cooling", True)
+    dry_run = call.data.get("dry_run", False)
+    coord = _get_target_coordinator(hass, entity_id)
+    suffix = " (dry-run)" if dry_run else ""
+    scope = f"unit {unit_entity_id}" if unit_entity_id else "all units"
+    cooling_str = "with cooling" if include_cooling else "heating-only"
+    # Multi-window default; explicit days_back overrides to single-pass.
+    if days_back is not None:
+        windows = (int(days_back),)
+        multi_window = False
+    else:
+        windows = tuple(OBSTRUCTION_STABILITY_WINDOWS)
+        multi_window = True
+    _LOGGER.info(
+        f"Service called: fit_solar_obstruction{suffix} "
+        f"({scope}, windows={list(windows)}, {cooling_str}, "
+        f"coordinator={coord.entry.entry_id})"
+    )
+
+    # One step on one log: every window and the final pass see the same hours.
+    return await coord.async_on_full_log(
+        partial(
+            _fit_solar_obstruction, coord, unit_entity_id, windows,
+            multi_window, include_cooling, dry_run,
+        ),
+        max(windows),
+    )
+
+
+def _fit_solar_obstruction(
+    coord: HeatingDataCoordinator,
+    unit_entity_id: str | None,
+    windows: tuple[int, ...],
+    multi_window: bool,
+    include_cooling: bool,
+    dry_run: bool,
+) -> dict:
+    """The fits, stability check and response of ``fit_solar_obstruction``."""
+    from .const import (
+        OBSTRUCTION_STABILITY_TOLERANCE_DEG,
+        OBSTRUCTION_STABILITY_MIN_AGREEING,
+    )
+
+    # Run one fit per window.  Auto-write is gone, so passes are
+    # independent and order-insensitive; we just collect each
+    # pass's per-(entity, facade, side) ``best_critical_elev`` for
+    # the stability decision.
+    per_window_results: dict[int, dict] = {}
+    for w in windows:
+        per_window_results[w] = coord.learning.fit_solar_obstruction(
+            hourly_log=list(coord._hourly_log),
+            coordinator=coord,
+            entity_id=unit_entity_id,
+            days_back=w,
+            include_cooling=include_cooling,
+            dry_run=dry_run,
+            # First pass: stability=True default (all bypass).
+            # Stability is injected on the final pass below.
+        )
+
+    def _gate_value(window_res: dict, eid: str, facade: str, side: str):
+        """Pull ``best_critical_elev`` from a fit result; returns
+        ``None`` when the boundary did not learn (so the stability
+        check naturally excludes non-fits)."""
+        ent = window_res.get(eid)
+        if not isinstance(ent, dict):
+            return None
+        facade_block = ent.get(facade)
+        if not isinstance(facade_block, dict):
+            return None
+        side_block = facade_block.get(side)
+        if not isinstance(side_block, dict):
+            return None
+        if not side_block.get("learned"):
+            return None
+        return side_block.get("best_critical_elev")
+
+    # Pick the longest window as the "primary" (most data → tightest
+    # SSE numbers) and inject stability into a final pass on that
+    # window only.  Multi-pass dispatch above already touched all
+    # windows; the final pass reuses primary_window data to keep
+    # cost predictable.  When ``multi_window=False`` (explicit
+    # days_back) we skip the stability gate entirely and surface
+    # the single pass directly.
+    primary_window = max(windows)
+    primary_result = per_window_results[primary_window]
+
+    # Identify every (eid, facade, side) the user might care about
+    # — anything that learned in the primary pass is a candidate.
+    candidates: set[tuple[str, str, str]] = set()
+    for eid_key, entity_block in primary_result.items():
+        if not isinstance(entity_block, dict):
+            continue
+        if eid_key in (
+            "dry_run",
+            "n_skipped_cooling_unlearned",
+            "n_skipped_learning_status",
+            "suggested_gates",
+        ):
+            continue
+        for facade in ("s", "e", "w"):
+            f_block = entity_block.get(facade)
+            if not isinstance(f_block, dict):
+                continue
+            for side in ("low", "high"):
+                if isinstance(f_block.get(side), dict):
+                    candidates.add((eid_key, facade, side))
+
+    stability_per_facade_per_entity: dict[
+        str, dict[tuple[str, str], bool]
+    ] = {}
+    stability_summary: dict[str, dict[str, dict[str, dict]]] = {}
+    for eid_key, facade, side in candidates:
+        values = []
+        for w in windows:
+            v = _gate_value(per_window_results[w], eid_key, facade, side)
+            if v is not None:
+                values.append((w, v))
+        stable = False
+        agreeing_pair = None
+        if multi_window and len(values) >= OBSTRUCTION_STABILITY_MIN_AGREEING:
+            # Find any group of MIN_AGREEING values within tolerance
+            # of one another (transitively — full pairwise check on
+            # 3 elements is trivial).
+            for i in range(len(values)):
+                near = [values[i]]
+                for j in range(len(values)):
+                    if i == j:
+                        continue
+                    if (
+                        abs(values[j][1] - values[i][1])
+                        <= OBSTRUCTION_STABILITY_TOLERANCE_DEG
+                    ):
+                        near.append(values[j])
+                if len(near) >= OBSTRUCTION_STABILITY_MIN_AGREEING:
+                    stable = True
+                    agreeing_pair = sorted(
+                        [(w, round(v, 2)) for w, v in near]
+                    )
+                    break
+        elif not multi_window and len(values) >= 1:
+            # Single-pass debug mode — no stability gate.
+            stable = True
+        stability_per_facade_per_entity.setdefault(eid_key, {})[
+            (facade, side)
+        ] = stable
+        stability_summary.setdefault(eid_key, {}).setdefault(
+            facade, {}
+        )[side] = {
+            "per_window_values": [
+                {"days_back": w, "value": round(v, 2)} for w, v in values
+            ],
+            "stable_across_windows": stable,
+            "agreeing_pair": agreeing_pair,
+            "tolerance_deg": OBSTRUCTION_STABILITY_TOLERANCE_DEG,
+            "min_agreeing": OBSTRUCTION_STABILITY_MIN_AGREEING,
+        }
+
+    # Final pass on the primary window with stability injected.
+    # This is the result we surface to the user; per_window dict
+    # is kept for transparency / debug.
+    final_result = coord.learning.fit_solar_obstruction(
+        hourly_log=list(coord._hourly_log),
+        coordinator=coord,
+        entity_id=unit_entity_id,
+        days_back=primary_window,
+        include_cooling=include_cooling,
+        dry_run=dry_run,
+        stability_per_facade_per_entity=stability_per_facade_per_entity,
+    )
+
+    suggested_gates = final_result.get("suggested_gates", [])
+    return {
+        "status": "ok",
+        "dry_run": dry_run,
+        "multi_window": multi_window,
+        "primary_window_days": primary_window,
+        "windows_evaluated": list(windows),
+        "suggested_gates": suggested_gates,
+        "suggested_count": len(suggested_gates),
+        "stability": stability_summary,
+        "per_entity": final_result,
+        "per_window": {
+            str(w): per_window_results[w] for w in windows
+        },
+    }
+
+
+async def handle_apply_obstruction_gate(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the apply-obstruction-gate service call (#1020).
+
+    Writes one ``(entity, facade, side)`` slot in
+    ``_critical_elev_per_facade_per_unit``.  Plausibility-range
+    validation matches the auto-suggestion gate; pass ``value=None``
+    to clear a previously-set gate.  ``dry_run=True`` returns the
+    planned change without writing.
+
+    Intended workflow: user runs ``fit_solar_obstruction``, reviews
+    ``suggested_gates``, then calls this service once per accepted
+    suggestion.  The service exists because #1020 removed auto-write
+    from the fit path — the rationale is that obstruction gates are
+    informed decisions, not automatic convergences.
+    """
+    from .const import (
+        OBSTRUCTION_LOW_PLAUSIBLE_RANGE,
+        OBSTRUCTION_HIGH_PLAUSIBLE_RANGE,
+    )
+
+    entity_id = call.data.get("entity_id")
+    unit_entity_id = call.data["unit_entity_id"]
+    facade = call.data["facade"]
+    side = call.data["side"]
+    clear = call.data.get("clear", False)
+    value = call.data.get("value")
+    dry_run = call.data.get("dry_run", False)
+    coord = _get_target_coordinator(hass, entity_id)
+
+    # ``clear=True`` resets the slot to ``None`` (the equivalent of
+    # passing ``value: null``, but reachable through HA's number-
+    # selector UI which cannot send null).  When ``clear`` is set,
+    # ``value`` is ignored — explicit beats implicit, and a user
+    # ticking the clear box does not want to accidentally re-write
+    # a leftover number from the previous service call.
+    if clear:
+        value_f = None
+    elif value is not None:
+        # Plausibility validation: same ranges as the auto-
+        # suggestion gate.  Reject out-of-range values at the
+        # boundary instead of writing them silently — keeps the
+        # storage state consistent with what the auto-fit would
+        # have considered acceptable.
+        if side == "low":
+            lo, hi = OBSTRUCTION_LOW_PLAUSIBLE_RANGE
+        else:
+            lo, hi = OBSTRUCTION_HIGH_PLAUSIBLE_RANGE
+        value_f = float(value)
+        if not (lo <= value_f <= hi):
+            raise ServiceValidationError(
+                f"apply_obstruction_gate: value {value_f} outside "
+                f"plausibility range [{lo}, {hi}] for side={side!r}.  "
+                "If you genuinely have an obstruction outside this "
+                "range (rare), edit storage directly."
+            )
+    else:
+        raise ServiceValidationError(
+            "apply_obstruction_gate: pass either ``value`` (number) "
+            "to write a gate, or ``clear: true`` to reset the slot. "
+            "Neither was provided."
+        )
+
+    crit_state = coord._critical_elev_per_facade_per_unit
+    if not isinstance(crit_state, dict):
+        crit_state = {}
+        coord._critical_elev_per_facade_per_unit = crit_state
+
+    entity_state = crit_state.get(unit_entity_id)
+    if not isinstance(entity_state, dict):
+        entity_state = {
+            "s": {"low": None, "high": None},
+            "e": {"low": None, "high": None},
+            "w": {"low": None, "high": None},
+        }
+    facade_state = entity_state.get(facade)
+    if not isinstance(facade_state, dict):
+        facade_state = {"low": None, "high": None}
+        entity_state[facade] = facade_state
+
+    before = facade_state.get(side)
+    op = "clear" if clear else "write"
+    _LOGGER.info(
+        f"Service called: apply_obstruction_gate [{op}] "
+        f"unit={unit_entity_id} facade={facade} side={side} "
+        f"{before} → {value_f}{' (dry-run)' if dry_run else ''} "
+        f"(coordinator={coord.entry.entry_id})"
+    )
+
+    if dry_run:
+        return {
+            "status": "ok",
+            "dry_run": True,
+            "entity_id": unit_entity_id,
+            "facade": facade,
+            "side": side,
+            "before": before,
+            "after": value_f,
+            "wrote": False,
+        }
+
+    facade_state[side] = value_f
+    crit_state[unit_entity_id] = entity_state
+    await coord._async_save_data(force=True)
+    return {
+        "status": "ok",
+        "dry_run": False,
+        "entity_id": unit_entity_id,
+        "facade": facade,
+        "side": side,
+        "before": before,
+        "after": value_f,
+        "wrote": True,
+    }
+
+
+async def handle_apply_implied_coefficient(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the apply-implied-coefficient service call.
+
+    Writes ``diagnose_solar``'s implied LS-fit into the live
+    coefficient for one (unit, mode regime), with per-direction
+    stability guards.  ``dry_run=true`` shows what would be
+    applied without writing.  ``force=true`` overrides the
+    per-direction stability guard (use after manually verifying
+    the implied is trustworthy on a noisy install).  ``days_back``
+    defaults to 30 — fitting only on recent data avoids
+    contamination from pre-retrain or pre-upgrade entries.
+    """
+    entity_id = call.data.get("entity_id")
+    unit_entity_id = call.data["unit_entity_id"]  # Required
+    mode = call.data.get("mode", "heating")
+    days_back = call.data.get("days_back", 30)
+    dry_run = call.data.get("dry_run", False)
+    force = call.data.get("force", False)
+    dimension = call.data.get("dimension", "both")
+    coord = _get_target_coordinator(hass, entity_id)
+    # Conditional ``last Nd`` mirrors the coordinator-side log line
+    # — currently the schema default forces a non-None value here,
+    # but the conditional keeps the log readable if the schema
+    # default is ever changed to None.
+    suffix = (
+        f" [{mode}]"
+        f"{f', last {days_back}d' if days_back is not None else ''}"
+        f"{', dry-run' if dry_run else ''}"
+        f"{', forced' if force else ''}"
+    )
+    _LOGGER.info(
+        f"Service called: apply_implied_coefficient for {unit_entity_id}{suffix} "
+        f"(coordinator={coord.entry.entry_id})"
+    )
+    return await coord.async_apply_implied_coefficient(
+        entity_id=unit_entity_id,
+        mode=mode,
+        dry_run=dry_run,
+        force=force,
+        days_back=days_back,
+        dimension=dimension,
+    )
+
+
+# ------------------------------------------------------------------
+# Tobit live-learner experimental services (#904 stage 3, storage v5)
+# ------------------------------------------------------------------
+async def handle_set_experimental_tobit_live_learner(hass: HomeAssistant, call: ServiceCall):
+    """Toggle the master flag for the Tobit live-learner.
+
+    Default is True on 1.3.5+ via the load-time marker; this
+    handler exists so users can explicitly disable.  Disable
+    persists across restart because the marker is stamped both
+    at load-time and here — no path leaves it unset post-1.3.5.
+    ``confirm: true`` is required when enabling to guard against
+    accidental activation via copy-paste from documentation
+    snippets.
+    """
+    entity_id = call.data.get("entity_id")
+    enabled = bool(call.data["enabled"])
+    confirm = bool(call.data.get("confirm", False))
+    if enabled and not confirm:
+        # ServiceValidationError surfaces the message in HA's "Call
+        # Service" UI; raw ValueError was reported as a generic
+        # error and the rationale text never reached the user.
+        raise ServiceValidationError(
+            "set_experimental_tobit_live_learner: pass confirm=true "
+            "alongside enabled=true to acknowledge that the Tobit "
+            "learner replaces NLMS as primary writer for "
+            "plausibility-passing entities."
+        )
+    coord = _get_target_coordinator(hass, entity_id)
+    coord._experimental_tobit_live_learner = enabled
+    # Stamp the marker — guarantees this explicit user action
+    # commits regardless of whether the load-time flip happened
+    # to land between save cycles.  Belt-and-braces against the
+    # race where the user disables before async_load_data
+    # completes (handler set False, load reads missing-marker,
+    # load flips back to True): with the stamp here, a load
+    # following a service-disable observes marker=True and
+    # leaves the False intact.
+    coord._tobit_default_applied = True
+    scope_count = len(getattr(coord, "_tobit_live_entities", frozenset()))
+    scope_desc = (
+        "auto-mode (plausibility-gate decides per entity)"
+        if scope_count == 0
+        else f"scope-restricted to {scope_count} entities"
+    )
+    _LOGGER.info(
+        "Tobit live-learner master flag set to %s — %s",
+        enabled, scope_desc,
+    )
+    await coord._async_save_data(force=True)
+
+
+async def handle_set_tobit_live_entities(hass: HomeAssistant, call: ServiceCall):
+    """Set the optional scope-override list for the Tobit live path.
+
+    Replaces the full list (not additive).  Empty list = auto-mode
+    (every eligible entity is candidate; plausibility-gate decides
+    per entity whether Tobit writes — noise loads filtered, real
+    VPs pass).  Non-empty list = scope-restrict to listed entities;
+    others stay on NLMS.  The plausibility-gate still applies
+    within the scope — explicit allow-listing does not bypass the
+    noise-load filter.  Stamps the marker for parity with the flag
+    handler.
+    """
+    entity_id = call.data.get("entity_id")
+    entities = list(call.data["entities"])
+    coord = _get_target_coordinator(hass, entity_id)
+    if unknown := sorted(set(entities).difference(coord.energy_sensors)):
+        raise ServiceValidationError(
+            f"Not among this instance's energy sensors: {', '.join(unknown)}"
+        )
+    coord._tobit_live_entities = frozenset(entities)
+    coord._tobit_default_applied = True
+    _LOGGER.info(
+        "Tobit live-learner scope updated: %s",
+        ", ".join(sorted(entities)) if entities
+        else "auto-mode (empty list — plausibility-gate decides per entity)",
+    )
+    await coord._async_save_data(force=True)
+
+
+async def handle_reset_tobit_live_state(hass: HomeAssistant, call: ServiceCall):
+    """Clear the running sufficient-statistic for one or all entities.
+
+    Without ``unit_entity_id``: clears state for all entities.
+    With ``unit_entity_id``: clears state for that single entity
+    only (both regimes).  Coefficient values in
+    ``solar_coefficients_per_unit`` are NOT touched — use
+    ``reset_solar_learning`` for that.  After this call the live
+    learner enters cold-start (NLMS-fallback fires until n_eff
+    ≥ TOBIT_MIN_NEFF rebuilds).
+    """
+    entity_id = call.data.get("entity_id")
+    unit_entity_id = call.data.get("unit_entity_id")
+    coord = _get_target_coordinator(hass, entity_id)
+    if unit_entity_id is None:
+        cleared = len(coord._tobit_sufficient_stats)
+        coord._tobit_sufficient_stats = {}
+        coord._nlms_shadow_coefficients = {}
+        _LOGGER.info(
+            "Tobit live-learner state cleared for %d entities (cold-start)",
+            cleared,
+        )
+    else:
+        coord._tobit_sufficient_stats.pop(unit_entity_id, None)
+        coord._nlms_shadow_coefficients.pop(unit_entity_id, None)
+        _LOGGER.info(
+            "Tobit live-learner state cleared for %s (cold-start)",
+            unit_entity_id,
+        )
+    await coord._async_save_data(force=True)
+
+
+async def handle_backup_data(hass: HomeAssistant, call: ServiceCall):
+    """Handle the backup data service call."""
+    entity_id = call.data.get("entity_id")
+    file_path = call.data.get("file_path")
+    _LOGGER.info(f"Service called to backup data to {file_path}")
+
+    coord = _get_target_coordinator(hass, entity_id)
+    await coord.async_backup_data(file_path)
+
+
+async def handle_restore_data(hass: HomeAssistant, call: ServiceCall):
+    """Handle the restore data service call."""
+    entity_id = call.data.get("entity_id")
+    file_path = call.data.get("file_path")
+    _LOGGER.info(f"Service called to restore data from {file_path}")
+
+    coord = _get_target_coordinator(hass, entity_id)
+    await coord.async_restore_data(file_path)
+
+
+async def handle_replace_sensor(hass: HomeAssistant, call: ServiceCall):
+    """Handle the replace sensor source service call."""
+    entity_id = call.data.get("entity_id")
+    old_id = call.data.get("old_entity_id")
+    new_id = call.data.get("new_entity_id")
+
+    # Without a target, try all instances.
+    coordinators = [_get_target_coordinator(hass, entity_id)] if entity_id else _get_coordinators(hass)
+    _LOGGER.info(f"Service called to replace sensor: {old_id} -> {new_id} ({len(coordinators)} instance(s))")
+    for coord in coordinators:
+        await coord.async_replace_sensor_and_reload(old_id, new_id)
+
+
+async def handle_compare_periods(hass: HomeAssistant, call: ServiceCall):
+    """Handle the compare periods service call."""
+    entity_id = call.data.get("entity_id")
+    p1_start = call.data.get("period_1_start")
+    p1_end = call.data.get("period_1_end")
+    p2_start = call.data.get("period_2_start")
+    p2_end = call.data.get("period_2_end")
+
+    _LOGGER.info(f"Service called to compare periods: {p1_start}-{p1_end} vs {p2_start}-{p2_end}")
+
+    coord = _get_target_coordinator(hass, entity_id)
+    await coord.async_compare_periods(p1_start, p1_end, p2_start, p2_end)
+
+
+async def handle_exit_cooldown(hass: HomeAssistant, call: ServiceCall):
+    """Handle the exit cooldown service call."""
+    entity_id = call.data.get("entity_id")
+    _LOGGER.info("Service called to exit auxiliary cooldown.")
+
+    coord = _get_target_coordinator(hass, entity_id)
+    await coord.async_exit_cooldown()
+
+
+async def handle_calibrate_wind_thresholds(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the calibrate wind thresholds service call."""
+    entity_id = call.data.get("entity_id")
+    days = call.data.get("days", 60)
+
+    target_coordinator = _get_target_coordinator(hass, entity_id)
+    _LOGGER.debug("Handling calibrate_wind_thresholds for %d days (coordinator: %s)", days, target_coordinator.entry.entry_id)
+    return await target_coordinator.async_on_full_log(
+        partial(target_coordinator.statistics.calibrate_wind_thresholds, days=days), days
+    )
+
+
+# Suggestion only (#1045):
+# the balance point is config-entry data and is changed in the
+# reconfigure flow, never written by this service.
+async def handle_calibrate_balance_point(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the calibrate balance point service call."""
+    from .balance_point import calibrate_balance_point, model_snapshot
+
+    target_coordinator = _get_target_coordinator(hass, call.data.get("entity_id"))
+    _LOGGER.debug(
+        "Handling calibrate_balance_point (coordinator: %s)",
+        target_coordinator.entry.entry_id,
+    )
+    # A year of daily fits over a (cp, shift, carry-over) grid takes
+    # a few seconds (several times more on small hardware): run it off the event loop,
+    # on copies taken here so the coordinator cannot mutate them mid-fit.
+    snapshot = await target_coordinator.async_on_full_log(
+        partial(model_snapshot, target_coordinator)
+    )
+    return await hass.async_add_executor_job(
+        calibrate_balance_point, target_coordinator, snapshot
+    )
+
+
+# Heat-source type per unit (heat_source.py).  The classification also
+# runs in the background after midnight, weekly; this runs it now.
+async def handle_classify_heat_sources(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the classify heat sources service call."""
+    coord = _get_target_coordinator(hass, call.data.get("entity_id"))
+    return await coord.async_classify_heat_sources()
+
+
+async def handle_set_heat_source_type(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the set heat source type service call (``auto`` clears)."""
+    coord = _get_target_coordinator(hass, call.data.get("entity_id"))
+    try:
+        return await coord.async_set_heat_source_type(
+            call.data["unit_entity_id"], call.data["heat_source_type"],
+        )
+    except ValueError as err:
+        raise ServiceValidationError(str(err)) from err
+
+
+async def handle_mark_invalid_period(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the mark invalid period service call."""
+    coord = _get_target_coordinator(hass, call.data.get("entity_id"))
+    try:
+        return await coord.async_mark_invalid_period(
+            call.data["unit_entity_id"], call.data["start"],
+            call.data.get("end"), call.data.get("note"),
+        )
+    except ValueError as err:
+        raise ServiceValidationError(str(err)) from err
+
+
+async def handle_remove_invalid_period(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the remove invalid period service call."""
+    coord = _get_target_coordinator(hass, call.data.get("entity_id"))
+    try:
+        return await coord.async_remove_invalid_period(
+            call.data["unit_entity_id"], call.data.get("start"), call.data.get("end"),
+        )
+    except ValueError as err:
+        raise ServiceValidationError(str(err)) from err
+
+
+async def handle_calibrate_unit_thresholds(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the calibrate unit thresholds service call.
+
+    Recomputes per-unit min-base thresholds from dark-hour actuals.
+    Safe to call anytime; thresholds update in-place and are persisted
+    on the next storage save.  Returns the same diagnostic dict that
+    startup calibration logs.
+    """
+    entity_id = call.data.get("entity_id")
+    days = call.data.get("days", 30)
+
+    target_coordinator = _get_target_coordinator(hass, entity_id)
+    _LOGGER.debug(
+        "Handling calibrate_unit_thresholds for %d days (coordinator: %s)",
+        days, target_coordinator.entry.entry_id,
+    )
+    result = await target_coordinator.async_on_full_log(
+        partial(
+            target_coordinator._calibrate_per_unit_min_base_thresholds, sample_days=days
+        ),
+        days,
+    )
+    if result.get("status") == "ok" and (
+        result.get("updated") or result.get("rejected")
+    ):
+        await target_coordinator._async_save_data(force=True)
+    return result
+
+
+async def handle_calibrate_inertia(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the calibrate inertia service call."""
+    entity_id = call.data.get("entity_id")
+    days = call.data.get("days", 30)
+    centered = call.data.get("centered_energy_average", False)
+    test_asymmetric = call.data.get("test_asymmetric", False)
+    test_delta_t_scaling = call.data.get("test_delta_t_scaling", False)
+    test_exponential_kernel = call.data.get("test_exponential_kernel", False)
+
+    target_coordinator = _get_target_coordinator(hass, entity_id)
+    _LOGGER.debug("Handling calibrate_inertia for %d days (coordinator: %s)", days, target_coordinator.entry.entry_id)
+    # A year of hourly data takes seconds (several times more on small
+    # hardware): off the event loop, on a copy of what the coordinator
+    # keeps learning into.
+    statistics = target_coordinator.statistics
+    snapshot = await target_coordinator.async_on_full_log(statistics.inertia_snapshot, days)
+    return await hass.async_add_executor_job(partial(
+        statistics.calibrate_inertia,
+        days=days,
+        centered_energy_average=centered,
+        test_asymmetric=test_asymmetric,
+        test_delta_t_scaling=test_delta_t_scaling,
+        test_exponential_kernel=test_exponential_kernel,
+        snapshot=snapshot,
+    ))
+
+
+async def handle_get_forecast(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the get forecast service call.
+
+    When ``isolate_sensor`` is provided, the returned forecast represents
+    only that sensor's share of the building total — computed as
+    ``max(0, global − Σ per_unit for all *other* sensors)``.  This is the
+    demand signal that an MPC solver needs: the portion of heat loss that
+    the target unit must cover after all other units have contributed their
+    predicted share.
+    """
+    entity_id = call.data.get("entity_id")
+    days = call.data.get("days", 1)
+    isolate_sensor = call.data.get("isolate_sensor")
+    human_readable = call.data.get("human_readable", False)
+
+    target_coordinator = _get_target_coordinator(hass, entity_id)
+    _LOGGER.debug("Handling get_forecast for %d days (coordinator: %s)", days, target_coordinator.entry.entry_id)
+
+    now = dt_util.now()
+    start_time = now
+    end_time = now + timedelta(days=days)
+
+    result = target_coordinator.forecast.get_hourly_forecast(start_time, end_time)
+
+    if isolate_sensor and isolate_sensor in target_coordinator.energy_sensors:
+        # Subtraction-based forecast isolation: the global prediction
+        # includes all units.  Subtract predicted contributions from every
+        # unit *except* the target to isolate the target's demand.
+        for hour_entry in result:
+            breakdown = hour_entry.get("unit_breakdown", {})
+            other_sum = sum(
+                stats.get("net_kwh", 0.0)
+                for sid, stats in breakdown.items()
+                if sid != isolate_sensor
+            )
+            isolated = max(0.0, hour_entry["kwh"] - other_sum)
+            hour_entry["kwh"] = round(isolated, 2)
+            hour_entry["isolated_for"] = isolate_sensor
+            hour_entry["subtracted_kwh"] = round(other_sum, 2)
+
+    if human_readable:
+        return _build_human_readable_forecast(hass, result)
+
+    return {"forecast": result}
+
+
+async def handle_diagnose_model(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the diagnose model service call."""
+    entity_id = call.data.get("entity_id")
+    days = call.data.get("days", 30)
+    coord = _get_target_coordinator(hass, entity_id)
+    _LOGGER.info(f"Service called: diagnose_model (days={days}, coordinator={coord.entry.entry_id})")
+    return await coord.async_on_full_log(partial(coord.diagnose_model, days_back=days), days)
+
+
+async def handle_diagnose_solar(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """Handle the diagnose solar service call."""
+    entity_id = call.data.get("entity_id")
+    days = call.data.get("days", 30)
+    apply_decay = call.data.get("apply_battery_decay", False)
+    coord = _get_target_coordinator(hass, entity_id)
+    _LOGGER.info(f"Service called: diagnose_solar (days={days}, apply_battery_decay={apply_decay}, coordinator={coord.entry.entry_id})")
+    return await coord.async_on_full_log(
+        partial(coord.diagnose_solar, days_back=days, apply_battery_decay=apply_decay), days
+    )
+
+
+# Every service of the integration: name, handler, schema, response support.
+# Setup registers and the last unload removes exactly what is listed here.
+SERVICES = (
+    (SERVICE_IMPORT_CSV, handle_import_csv, SERVICE_SCHEMA_IMPORT, SupportsResponse.NONE),
+    (SERVICE_EXPORT_CSV, handle_export_csv, SERVICE_SCHEMA_EXPORT, SupportsResponse.NONE),
+    (SERVICE_RESET_LEARNING, handle_reset_learning, SERVICE_SCHEMA_RESET, SupportsResponse.NONE),
+    (SERVICE_RESET_UNIT_LEARNING, handle_reset_unit_learning, SERVICE_SCHEMA_RESET_UNIT, SupportsResponse.NONE),
+    (SERVICE_RESET_FORECAST_ACCURACY, handle_reset_forecast_accuracy, SERVICE_SCHEMA_RESET_ACCURACY, SupportsResponse.NONE),
+    (SERVICE_RESET_SOLAR_LEARNING, handle_reset_solar_learning, SERVICE_SCHEMA_RESET_SOLAR, SupportsResponse.ONLY),
+    (SERVICE_RETRAIN_FROM_HISTORY, handle_retrain_from_history, SERVICE_SCHEMA_RETRAIN, SupportsResponse.ONLY),
+    (SERVICE_RETRAIN_UNIT_FROM_HISTORY, handle_retrain_unit_from_history, SERVICE_SCHEMA_RETRAIN_UNIT, SupportsResponse.ONLY),
+    (SERVICE_BATCH_FIT_SOLAR, handle_batch_fit_solar, SERVICE_SCHEMA_BATCH_FIT_SOLAR, SupportsResponse.ONLY),
+    (SERVICE_BATCH_FIT_SOLAR_4D, handle_batch_fit_solar_4d, SERVICE_SCHEMA_BATCH_FIT_SOLAR_4D, SupportsResponse.ONLY),
+    (SERVICE_FIT_SOLAR_OBSTRUCTION, handle_fit_solar_obstruction, SERVICE_SCHEMA_FIT_SOLAR_OBSTRUCTION, SupportsResponse.ONLY),
+    (SERVICE_APPLY_OBSTRUCTION_GATE, handle_apply_obstruction_gate, SERVICE_SCHEMA_APPLY_OBSTRUCTION_GATE, SupportsResponse.ONLY),
+    (SERVICE_APPLY_IMPLIED_COEFFICIENT, handle_apply_implied_coefficient, SERVICE_SCHEMA_APPLY_IMPLIED_COEFFICIENT, SupportsResponse.ONLY),
+    (SERVICE_SET_EXPERIMENTAL_TOBIT_LIVE_LEARNER, handle_set_experimental_tobit_live_learner, SERVICE_SCHEMA_SET_EXPERIMENTAL_TOBIT_LIVE_LEARNER, SupportsResponse.NONE),
+    (SERVICE_SET_TOBIT_LIVE_ENTITIES, handle_set_tobit_live_entities, SERVICE_SCHEMA_SET_TOBIT_LIVE_ENTITIES, SupportsResponse.NONE),
+    (SERVICE_RESET_TOBIT_LIVE_STATE, handle_reset_tobit_live_state, SERVICE_SCHEMA_RESET_TOBIT_LIVE_STATE, SupportsResponse.NONE),
+    (SERVICE_BACKUP_DATA, handle_backup_data, SERVICE_SCHEMA_BACKUP, SupportsResponse.NONE),
+    (SERVICE_RESTORE_DATA, handle_restore_data, SERVICE_SCHEMA_RESTORE, SupportsResponse.NONE),
+    (SERVICE_REPLACE_SENSOR, handle_replace_sensor, SERVICE_SCHEMA_REPLACE_SENSOR, SupportsResponse.NONE),
+    (SERVICE_COMPARE_PERIODS, handle_compare_periods, SERVICE_SCHEMA_COMPARE_PERIODS, SupportsResponse.NONE),
+    (SERVICE_EXIT_COOLDOWN, handle_exit_cooldown, SERVICE_SCHEMA_EXIT_COOLDOWN, SupportsResponse.NONE),
+    (SERVICE_CALIBRATE_WIND_THRESHOLDS, handle_calibrate_wind_thresholds, SERVICE_SCHEMA_CALIBRATE_WIND, SupportsResponse.ONLY),
+    (SERVICE_CALIBRATE_BALANCE_POINT, handle_calibrate_balance_point, SERVICE_SCHEMA_CALIBRATE_BALANCE_POINT, SupportsResponse.ONLY),
+    (SERVICE_CLASSIFY_HEAT_SOURCES, handle_classify_heat_sources, SERVICE_SCHEMA_CLASSIFY_HEAT_SOURCES, SupportsResponse.ONLY),
+    (SERVICE_SET_HEAT_SOURCE_TYPE, handle_set_heat_source_type, SERVICE_SCHEMA_SET_HEAT_SOURCE_TYPE, SupportsResponse.OPTIONAL),
+    (SERVICE_MARK_INVALID_PERIOD, handle_mark_invalid_period, SERVICE_SCHEMA_MARK_INVALID_PERIOD, SupportsResponse.OPTIONAL),
+    (SERVICE_REMOVE_INVALID_PERIOD, handle_remove_invalid_period, SERVICE_SCHEMA_REMOVE_INVALID_PERIOD, SupportsResponse.OPTIONAL),
+    (SERVICE_CALIBRATE_UNIT_THRESHOLDS, handle_calibrate_unit_thresholds, SERVICE_SCHEMA_CALIBRATE_UNIT_THRESHOLDS, SupportsResponse.ONLY),
+    (SERVICE_CALIBRATE_INERTIA, handle_calibrate_inertia, SERVICE_SCHEMA_CALIBRATE_INERTIA, SupportsResponse.ONLY),
+    (SERVICE_GET_FORECAST, handle_get_forecast, SERVICE_SCHEMA_GET_FORECAST, SupportsResponse.ONLY),
+    (SERVICE_DIAGNOSE_MODEL, handle_diagnose_model, SERVICE_SCHEMA_DIAGNOSE, SupportsResponse.ONLY),
+    (SERVICE_DIAGNOSE_SOLAR, handle_diagnose_solar, SERVICE_SCHEMA_DIAGNOSE_SOLAR, SupportsResponse.ONLY),
+)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Heating Analytics from a config entry."""
     
@@ -425,7 +1473,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     try:
         await coordinator.async_config_entry_first_refresh()
     except Exception as ex:  # noqa: BLE001 — HA config-entry setup boundary; any failure maps to ConfigEntryNotReady
-        raise ConfigEntryNotReady(f"Timeout while waiting for initial data: {ex}") from ex
+        # The coordinator wraps what went wrong in an exception without a text.
+        raise ConfigEntryNotReady(f"Could not start: {ex.__cause__ or ex}") from ex
 
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
@@ -441,1153 +1490,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, async_handle_stop)
     )
 
-    # Register Import Service
-    async def handle_import_csv(call: ServiceCall):
-        """Handle the CSV import service call."""
-        entity_id = call.data.get("entity_id")
-        file_path = call.data.get("file_path")
-        mapping = call.data.get("column_mapping")
-        update_model = call.data.get("update_model", True)
-
-        _LOGGER.info(f"Service called to import CSV from {file_path} (Update Model: {update_model})")
-
-        coord = _get_target_coordinator(hass, entity_id)
-        await coord.import_csv_data(file_path, mapping, update_model)
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_IMPORT_CSV,
-        handle_import_csv,
-        schema=SERVICE_SCHEMA_IMPORT
-    )
-
-    # Register Export Service
-    async def handle_export_csv(call: ServiceCall):
-        """Handle the CSV export service call."""
-        entity_id = call.data.get("entity_id")
-        file_path = call.data.get("file_path")
-        export_type = call.data.get("export_type")
-
-        _LOGGER.info(f"Service called to export CSV ({export_type}) to {file_path}")
-
-        coord = _get_target_coordinator(hass, entity_id)
-        await coord.export_csv_data(file_path, export_type)
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_EXPORT_CSV,
-        handle_export_csv,
-        schema=SERVICE_SCHEMA_EXPORT
-    )
-
-    # Register Reset Service
-    async def handle_reset_learning(call: ServiceCall):
-        """Handle the reset learning data service call."""
-        entity_id = call.data.get("entity_id")
-        coord = _get_target_coordinator(hass, entity_id)
-        _LOGGER.info("Service called to reset learning data (coordinator: %s).", coord.entry.entry_id)
-        await coord.async_reset_learning_data()
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_RESET_LEARNING,
-        handle_reset_learning,
-        schema=SERVICE_SCHEMA_RESET
-    )
-
-    # Register Reset Unit Learning Service
-    async def handle_reset_unit_learning(call: ServiceCall):
-        """Handle the reset unit learning data service call."""
-        entity_id = call.data.get("entity_id")
-        _LOGGER.info(f"Service called to reset learning data for {entity_id}")
-
-        for coord in _get_coordinators(hass):
-            await coord.async_reset_unit_learning_data(entity_id)
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_RESET_UNIT_LEARNING,
-        handle_reset_unit_learning,
-        schema=SERVICE_SCHEMA_RESET_UNIT
-    )
-
-    # Register Reset Forecast Accuracy Service
-    async def handle_reset_forecast_accuracy(call: ServiceCall):
-        """Handle the reset forecast accuracy service call."""
-        entity_id = call.data.get("entity_id")
-        coord = _get_target_coordinator(hass, entity_id)
-        _LOGGER.info("Service called to reset forecast accuracy (coordinator: %s).", coord.entry.entry_id)
-        await coord.async_reset_forecast_accuracy()
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_RESET_FORECAST_ACCURACY,
-        handle_reset_forecast_accuracy,
-        schema=SERVICE_SCHEMA_RESET_ACCURACY
-    )
-
-    # Register Reset Solar Learning Service
-    async def handle_reset_solar_learning(call: ServiceCall) -> dict:
-        """Handle the reset solar learning service call."""
-        entity_id = call.data.get("entity_id")
-        unit_entity_id = call.data.get("unit_entity_id")
-        replay_from_history = call.data.get("replay_from_history", False)
-        days_back = call.data.get("days_back")
-
-        coord = _get_target_coordinator(hass, entity_id)
-        scope = f"unit {unit_entity_id}" if unit_entity_id else "all units"
-        replay_suffix = (
-            f" + replay from history (days_back={days_back})"
-            if replay_from_history else ""
-        )
-        _LOGGER.info(
-            f"Service called: reset_solar_learning for {scope}{replay_suffix} "
-            f"(coordinator={coord.entry.entry_id})"
-        )
-        return await coord.async_reset_solar_learning_data(
-            unit_entity_id,
-            replay_from_history=replay_from_history,
-            days_back=days_back,
+    for name, handler, schema, supports_response in SERVICES:
+        # hass is bound here because ServiceCall.hass does not exist in older
+        # Home Assistant versions, and the integration declares no minimum.
+        hass.services.async_register(
+            DOMAIN, name, partial(handler, hass),
+            schema=schema, supports_response=supports_response,
         )
 
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_RESET_SOLAR_LEARNING,
-        handle_reset_solar_learning,
-        schema=SERVICE_SCHEMA_RESET_SOLAR,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    # Register Retrain From History Service
-    async def handle_retrain_from_history(call: ServiceCall) -> dict:
-        """Handle the retrain from history service call."""
-        entity_id = call.data.get("entity_id")
-        days_back = call.data.get("days_back")
-        reset_first = call.data.get("reset_first", False)
-        experimental_cop_smear = call.data.get("experimental_cop_smear", False)
-        dry_run = call.data.get("dry_run", False)
-
-        coord = _get_target_coordinator(hass, entity_id)
-        _LOGGER.info(
-            f"Service called: retrain_from_history (days_back={days_back}, reset_first={reset_first}, "
-            f"experimental_cop_smear={experimental_cop_smear}, dry_run={dry_run}, "
-            f"coordinator={coord.entry.entry_id})"
-        )
-        return await coord.retrain_from_history(
-            days_back=days_back, reset_first=reset_first,
-            experimental_cop_smear=experimental_cop_smear,
-            dry_run=dry_run,
-        )
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_RETRAIN_FROM_HISTORY,
-        handle_retrain_from_history,
-        schema=SERVICE_SCHEMA_RETRAIN,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    # Register Retrain Unit From History Service — targeted per-unit
-    # base coefficient retrain.  Default nudge (no reset); dry_run
-    # exposes the would-be diff without writing.
-    async def handle_retrain_unit_from_history(call: ServiceCall) -> dict:
-        entity_id = call.data.get("entity_id")  # HA instance disambiguator
-        unit_entity_id = call.data["unit_entity_id"]  # energy sensor to retrain
-        reset_first = bool(call.data.get("reset_first", False))
-        dry_run = bool(call.data.get("dry_run", False))
-        days_back = call.data.get("days_back")
-        coord = _get_target_coordinator(hass, entity_id)
-        _LOGGER.info(
-            f"Service called: retrain_unit_from_history unit={unit_entity_id} "
-            f"reset_first={reset_first} dry_run={dry_run} days_back={days_back} "
-            f"(coordinator={coord.entry.entry_id})"
-        )
-        return await coord.retrain_unit_from_history(
-            entity_id=unit_entity_id,
-            reset_first=reset_first,
-            dry_run=dry_run,
-            days_back=days_back,
-        )
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_RETRAIN_UNIT_FROM_HISTORY,
-        handle_retrain_unit_from_history,
-        schema=SERVICE_SCHEMA_RETRAIN_UNIT,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    # Register Batch-Fit Solar Service (#884)
-    async def handle_batch_fit_solar(call: ServiceCall) -> dict:
-        """Handle the batch-fit-solar service call.
-
-        On-demand periodic batch least-squares fit per (entity, mode)
-        regime over the modulating-regime hourly log.  Bridges the
-        mild-weather catch-22 where NLMS / inequality both produce zero
-        signal because expected base demand is near zero (e.g. west sun
-        peaks at the warmest part of the day).
-
-        ``days_back`` defaults to 30 at the service boundary (a fresh
-        fit shortly after a release should not absorb pre-upgrade data).
-        ``dry_run`` defaults to False; when True the service returns the
-        would-be coefficients without writing them.
-        """
-        entity_id = call.data.get("entity_id")
-        unit_entity_id = call.data.get("unit_entity_id")
-        # voluptuous defaults guarantee these keys exist post-schema.
-        days_back = call.data.get("days_back", 30)
-        dry_run = call.data.get("dry_run", False)
-        seed_live_window = call.data.get("seed_live_window", False)
-        coord = _get_target_coordinator(hass, entity_id)
-        scope = f"unit {unit_entity_id}" if unit_entity_id else "all units"
-        suffix_parts = [f"last {days_back}d"]
-        if dry_run:
-            suffix_parts.append("dry-run")
-        if seed_live_window:
-            suffix_parts.append("seed-live-window")
-        suffix = f" ({', '.join(suffix_parts)})"
-        _LOGGER.info(
-            f"Service called: batch_fit_solar for {scope}{suffix} "
-            f"(coordinator={coord.entry.entry_id})"
-        )
-        return await coord.async_batch_fit_solar(
-            entity_id=unit_entity_id,
-            days_back=days_back,
-            dry_run=dry_run,
-            seed_live_window=seed_live_window,
-        )
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_BATCH_FIT_SOLAR,
-        handle_batch_fit_solar,
-        schema=SERVICE_SCHEMA_BATCH_FIT_SOLAR,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    # Register 4D Shadow Batch-Fit Solar Service (#954)
-    async def handle_batch_fit_solar_4d(call: ServiceCall) -> dict:
-        """Handle the experimental 4D shadow batch-fit-solar service call.
-
-        Strict shadow: writes only to ``_solar_coefficients_4d_per_unit``.
-        No production read-path consumer yet.  Same gating + damping
-        semantics as the 3D path, but the per-row potential is the 4D
-        ``(s, e, w, diffuse)`` vector built from DNI/DHI via the
-        f41ffd8 hour-midpoint pipeline.
-        """
-        entity_id = call.data.get("entity_id")
-        unit_entity_id = call.data.get("unit_entity_id")
-        days_back = call.data.get("days_back", 30)
-        dry_run = call.data.get("dry_run", False)
-        seed_live_window = call.data.get("seed_live_window", False)
-        coord = _get_target_coordinator(hass, entity_id)
-        scope = f"unit {unit_entity_id}" if unit_entity_id else "all units"
-        suffix_parts = [f"last {days_back}d"]
-        if dry_run:
-            suffix_parts.append("dry-run")
-        if seed_live_window:
-            suffix_parts.append("seed-live-window")
-        suffix = f" ({', '.join(suffix_parts)})"
-        _LOGGER.info(
-            f"Service called: batch_fit_solar_4d for {scope}{suffix} "
-            f"(coordinator={coord.entry.entry_id})"
-        )
-        if seed_live_window:
-            _LOGGER.info(
-                "batch_fit_solar_4d: seed_live_window=True accepted but no-op "
-                "— there is no Stage-3 live Tobit window for the 4D shadow "
-                "learner yet; flag is reserved for future use."
-            )
-        result = coord.learning.batch_fit_solar_coefficients_4d(
-            hourly_log=coord._hourly_log,
-            solar_coefficients_4d_per_unit=coord._solar_coefficients_4d_per_unit,
-            energy_sensors=coord.energy_sensors,
-            coordinator=coord,
-            entity_id_filter=unit_entity_id,
-            unit_min_base=coord._per_unit_min_base_thresholds or None,
-            screen_affected_entities=getattr(
-                coord, "_screen_affected_set", None
-            ),
-            days_back=days_back,
-            dry_run=dry_run,
-            seed_live_window=seed_live_window,
-        )
-        applied_count = 0
-        skipped_count = 0
-        for regimes in result.values():
-            if not isinstance(regimes, dict):
-                skipped_count += 1
-                continue
-            if "skip_reason" in regimes and "heating" not in regimes:
-                skipped_count += 1
-                continue
-            for regime_diag in regimes.values():
-                if not isinstance(regime_diag, dict):
-                    continue
-                if regime_diag.get("applied"):
-                    applied_count += 1
-                elif regime_diag.get("skip_reason"):
-                    skipped_count += 1
-        if applied_count and not dry_run:
-            await coord._async_save_data(force=True)
-        response = {
-            "status": "ok",
-            "unit_entity_id": unit_entity_id,
-            "days_back": days_back,
-            "dry_run": dry_run,
-            "applied_count": applied_count,
-            "skipped_count": skipped_count,
-            "per_unit": result,
-        }
-        if seed_live_window:
-            response["seed_skip_reason"] = "no_live_window_4d"
-        return response
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_BATCH_FIT_SOLAR_4D,
-        handle_batch_fit_solar_4d,
-        schema=SERVICE_SCHEMA_BATCH_FIT_SOLAR_4D,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    # Register Fit Solar Obstruction Service (#991, per-entity in #1009)
-    async def handle_fit_solar_obstruction(call: ServiceCall) -> dict:
-        """Handle the fit-solar-obstruction service call (#1020).
-
-        Per-entity per-facade direct-beam critical_elev fit.  The fit
-        no longer auto-writes — passing gates surface as
-        ``suggested_gates`` only, and the user accepts each
-        suggestion explicitly via ``apply_obstruction_gate``.  Default
-        flow runs three time-window passes (30 / 60 / 90 days) and
-        gates ``applicable`` on multi-window stability + physical
-        plausibility + a stricter SSE-improvement threshold.  When
-        ``days_back`` is explicitly provided the handler degrades to
-        a single-pass debug mode (no stability gate, intended for
-        ad-hoc inspection of a specific window).
-        """
-        from .const import (
-            OBSTRUCTION_STABILITY_WINDOWS,
-            OBSTRUCTION_STABILITY_TOLERANCE_DEG,
-            OBSTRUCTION_STABILITY_MIN_AGREEING,
-        )
-
-        entity_id = call.data.get("entity_id")
-        unit_entity_id = call.data.get("unit_entity_id")
-        days_back = call.data.get("days_back")
-        include_cooling = call.data.get("include_cooling", True)
-        dry_run = call.data.get("dry_run", False)
-        coord = _get_target_coordinator(hass, entity_id)
-        suffix = " (dry-run)" if dry_run else ""
-        scope = f"unit {unit_entity_id}" if unit_entity_id else "all units"
-        cooling_str = "with cooling" if include_cooling else "heating-only"
-        # Multi-window default; explicit days_back overrides to single-pass.
-        if days_back is not None:
-            windows = (int(days_back),)
-            multi_window = False
-        else:
-            windows = tuple(OBSTRUCTION_STABILITY_WINDOWS)
-            multi_window = True
-        _LOGGER.info(
-            f"Service called: fit_solar_obstruction{suffix} "
-            f"({scope}, windows={list(windows)}, {cooling_str}, "
-            f"coordinator={coord.entry.entry_id})"
-        )
-
-        # Run one fit per window.  Auto-write is gone, so passes are
-        # independent and order-insensitive; we just collect each
-        # pass's per-(entity, facade, side) ``best_critical_elev`` for
-        # the stability decision.
-        per_window_results: dict[int, dict] = {}
-        for w in windows:
-            per_window_results[w] = coord.learning.fit_solar_obstruction(
-                hourly_log=list(coord._hourly_log),
-                coordinator=coord,
-                entity_id=unit_entity_id,
-                days_back=w,
-                include_cooling=include_cooling,
-                dry_run=dry_run,
-                # First pass: stability=True default (all bypass).
-                # Stability is injected on the final pass below.
-            )
-
-        def _gate_value(window_res: dict, eid: str, facade: str, side: str):
-            """Pull ``best_critical_elev`` from a fit result; returns
-            ``None`` when the boundary did not learn (so the stability
-            check naturally excludes non-fits)."""
-            ent = window_res.get(eid)
-            if not isinstance(ent, dict):
-                return None
-            facade_block = ent.get(facade)
-            if not isinstance(facade_block, dict):
-                return None
-            side_block = facade_block.get(side)
-            if not isinstance(side_block, dict):
-                return None
-            if not side_block.get("learned"):
-                return None
-            return side_block.get("best_critical_elev")
-
-        # Pick the longest window as the "primary" (most data → tightest
-        # SSE numbers) and inject stability into a final pass on that
-        # window only.  Multi-pass dispatch above already touched all
-        # windows; the final pass reuses primary_window data to keep
-        # cost predictable.  When ``multi_window=False`` (explicit
-        # days_back) we skip the stability gate entirely and surface
-        # the single pass directly.
-        primary_window = max(windows)
-        primary_result = per_window_results[primary_window]
-
-        # Identify every (eid, facade, side) the user might care about
-        # — anything that learned in the primary pass is a candidate.
-        candidates: set[tuple[str, str, str]] = set()
-        for eid_key, entity_block in primary_result.items():
-            if not isinstance(entity_block, dict):
-                continue
-            if eid_key in (
-                "dry_run",
-                "n_skipped_cooling_unlearned",
-                "n_skipped_learning_status",
-                "suggested_gates",
-            ):
-                continue
-            for facade in ("s", "e", "w"):
-                f_block = entity_block.get(facade)
-                if not isinstance(f_block, dict):
-                    continue
-                for side in ("low", "high"):
-                    if isinstance(f_block.get(side), dict):
-                        candidates.add((eid_key, facade, side))
-
-        stability_per_facade_per_entity: dict[
-            str, dict[tuple[str, str], bool]
-        ] = {}
-        stability_summary: dict[str, dict[str, dict[str, dict]]] = {}
-        for eid_key, facade, side in candidates:
-            values = []
-            for w in windows:
-                v = _gate_value(per_window_results[w], eid_key, facade, side)
-                if v is not None:
-                    values.append((w, v))
-            stable = False
-            agreeing_pair = None
-            if multi_window and len(values) >= OBSTRUCTION_STABILITY_MIN_AGREEING:
-                # Find any group of MIN_AGREEING values within tolerance
-                # of one another (transitively — full pairwise check on
-                # 3 elements is trivial).
-                for i in range(len(values)):
-                    near = [values[i]]
-                    for j in range(len(values)):
-                        if i == j:
-                            continue
-                        if (
-                            abs(values[j][1] - values[i][1])
-                            <= OBSTRUCTION_STABILITY_TOLERANCE_DEG
-                        ):
-                            near.append(values[j])
-                    if len(near) >= OBSTRUCTION_STABILITY_MIN_AGREEING:
-                        stable = True
-                        agreeing_pair = sorted(
-                            [(w, round(v, 2)) for w, v in near]
-                        )
-                        break
-            elif not multi_window and len(values) >= 1:
-                # Single-pass debug mode — no stability gate.
-                stable = True
-            stability_per_facade_per_entity.setdefault(eid_key, {})[
-                (facade, side)
-            ] = stable
-            stability_summary.setdefault(eid_key, {}).setdefault(
-                facade, {}
-            )[side] = {
-                "per_window_values": [
-                    {"days_back": w, "value": round(v, 2)} for w, v in values
-                ],
-                "stable_across_windows": stable,
-                "agreeing_pair": agreeing_pair,
-                "tolerance_deg": OBSTRUCTION_STABILITY_TOLERANCE_DEG,
-                "min_agreeing": OBSTRUCTION_STABILITY_MIN_AGREEING,
-            }
-
-        # Final pass on the primary window with stability injected.
-        # This is the result we surface to the user; per_window dict
-        # is kept for transparency / debug.
-        final_result = coord.learning.fit_solar_obstruction(
-            hourly_log=list(coord._hourly_log),
-            coordinator=coord,
-            entity_id=unit_entity_id,
-            days_back=primary_window,
-            include_cooling=include_cooling,
-            dry_run=dry_run,
-            stability_per_facade_per_entity=stability_per_facade_per_entity,
-        )
-
-        suggested_gates = final_result.get("suggested_gates", [])
-        return {
-            "status": "ok",
-            "dry_run": dry_run,
-            "multi_window": multi_window,
-            "primary_window_days": primary_window,
-            "windows_evaluated": list(windows),
-            "suggested_gates": suggested_gates,
-            "suggested_count": len(suggested_gates),
-            "stability": stability_summary,
-            "per_entity": final_result,
-            "per_window": {
-                str(w): per_window_results[w] for w in windows
-            },
-        }
-
-    async def handle_apply_obstruction_gate(call: ServiceCall) -> dict:
-        """Handle the apply-obstruction-gate service call (#1020).
-
-        Writes one ``(entity, facade, side)`` slot in
-        ``_critical_elev_per_facade_per_unit``.  Plausibility-range
-        validation matches the auto-suggestion gate; pass ``value=None``
-        to clear a previously-set gate.  ``dry_run=True`` returns the
-        planned change without writing.
-
-        Intended workflow: user runs ``fit_solar_obstruction``, reviews
-        ``suggested_gates``, then calls this service once per accepted
-        suggestion.  The service exists because #1020 removed auto-write
-        from the fit path — the rationale is that obstruction gates are
-        informed decisions, not automatic convergences.
-        """
-        from .const import (
-            OBSTRUCTION_LOW_PLAUSIBLE_RANGE,
-            OBSTRUCTION_HIGH_PLAUSIBLE_RANGE,
-        )
-
-        entity_id = call.data.get("entity_id")
-        unit_entity_id = call.data["unit_entity_id"]
-        facade = call.data["facade"]
-        side = call.data["side"]
-        clear = call.data.get("clear", False)
-        value = call.data.get("value")
-        dry_run = call.data.get("dry_run", False)
-        coord = _get_target_coordinator(hass, entity_id)
-
-        # ``clear=True`` resets the slot to ``None`` (the equivalent of
-        # passing ``value: null``, but reachable through HA's number-
-        # selector UI which cannot send null).  When ``clear`` is set,
-        # ``value`` is ignored — explicit beats implicit, and a user
-        # ticking the clear box does not want to accidentally re-write
-        # a leftover number from the previous service call.
-        if clear:
-            value_f = None
-        elif value is not None:
-            # Plausibility validation: same ranges as the auto-
-            # suggestion gate.  Reject out-of-range values at the
-            # boundary instead of writing them silently — keeps the
-            # storage state consistent with what the auto-fit would
-            # have considered acceptable.
-            if side == "low":
-                lo, hi = OBSTRUCTION_LOW_PLAUSIBLE_RANGE
-            else:
-                lo, hi = OBSTRUCTION_HIGH_PLAUSIBLE_RANGE
-            value_f = float(value)
-            if not (lo <= value_f <= hi):
-                raise ServiceValidationError(
-                    f"apply_obstruction_gate: value {value_f} outside "
-                    f"plausibility range [{lo}, {hi}] for side={side!r}.  "
-                    "If you genuinely have an obstruction outside this "
-                    "range (rare), edit storage directly."
-                )
-        else:
-            raise ServiceValidationError(
-                "apply_obstruction_gate: pass either ``value`` (number) "
-                "to write a gate, or ``clear: true`` to reset the slot. "
-                "Neither was provided."
-            )
-
-        crit_state = coord._critical_elev_per_facade_per_unit
-        if not isinstance(crit_state, dict):
-            crit_state = {}
-            coord._critical_elev_per_facade_per_unit = crit_state
-
-        entity_state = crit_state.get(unit_entity_id)
-        if not isinstance(entity_state, dict):
-            entity_state = {
-                "s": {"low": None, "high": None},
-                "e": {"low": None, "high": None},
-                "w": {"low": None, "high": None},
-            }
-        facade_state = entity_state.get(facade)
-        if not isinstance(facade_state, dict):
-            facade_state = {"low": None, "high": None}
-            entity_state[facade] = facade_state
-
-        before = facade_state.get(side)
-        op = "clear" if clear else "write"
-        _LOGGER.info(
-            f"Service called: apply_obstruction_gate [{op}] "
-            f"unit={unit_entity_id} facade={facade} side={side} "
-            f"{before} → {value_f}{' (dry-run)' if dry_run else ''} "
-            f"(coordinator={coord.entry.entry_id})"
-        )
-
-        if dry_run:
-            return {
-                "status": "ok",
-                "dry_run": True,
-                "entity_id": unit_entity_id,
-                "facade": facade,
-                "side": side,
-                "before": before,
-                "after": value_f,
-                "wrote": False,
-            }
-
-        facade_state[side] = value_f
-        crit_state[unit_entity_id] = entity_state
-        await coord._async_save_data(force=True)
-        return {
-            "status": "ok",
-            "dry_run": False,
-            "entity_id": unit_entity_id,
-            "facade": facade,
-            "side": side,
-            "before": before,
-            "after": value_f,
-            "wrote": True,
-        }
-
-    # #1020: legacy auto-write helper, convergence loop, and stale-
-    # state reconciliation removed.  The convergence loop existed to
-    # bridge the coefficient-bias-self-suppression failure mode when
-    # auto-writes from pass 1 fed batch_fit_solar_4d; with auto-write
-    # gone there is nothing for the loop to converge against.
-    # Coefficient refitting now happens only when the user explicitly
-    # accepts a gate via ``apply_obstruction_gate`` and chooses to
-    # follow up with ``batch_fit_solar_4d``.
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_FIT_SOLAR_OBSTRUCTION,
-        handle_fit_solar_obstruction,
-        schema=SERVICE_SCHEMA_FIT_SOLAR_OBSTRUCTION,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_APPLY_OBSTRUCTION_GATE,
-        handle_apply_obstruction_gate,
-        schema=SERVICE_SCHEMA_APPLY_OBSTRUCTION_GATE,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    # Register Apply Implied Coefficient Service (#884 follow-up)
-    async def handle_apply_implied_coefficient(call: ServiceCall) -> dict:
-        """Handle the apply-implied-coefficient service call.
-
-        Writes ``diagnose_solar``'s implied LS-fit into the live
-        coefficient for one (unit, mode regime), with per-direction
-        stability guards.  ``dry_run=true`` shows what would be
-        applied without writing.  ``force=true`` overrides the
-        per-direction stability guard (use after manually verifying
-        the implied is trustworthy on a noisy install).  ``days_back``
-        defaults to 30 — fitting only on recent data avoids
-        contamination from pre-retrain or pre-upgrade entries.
-        """
-        entity_id = call.data.get("entity_id")
-        unit_entity_id = call.data["unit_entity_id"]  # Required
-        mode = call.data.get("mode", "heating")
-        days_back = call.data.get("days_back", 30)
-        dry_run = call.data.get("dry_run", False)
-        force = call.data.get("force", False)
-        dimension = call.data.get("dimension", "both")
-        coord = _get_target_coordinator(hass, entity_id)
-        # Conditional ``last Nd`` mirrors the coordinator-side log line
-        # — currently the schema default forces a non-None value here,
-        # but the conditional keeps the log readable if the schema
-        # default is ever changed to None.
-        suffix = (
-            f" [{mode}]"
-            f"{f', last {days_back}d' if days_back is not None else ''}"
-            f"{', dry-run' if dry_run else ''}"
-            f"{', forced' if force else ''}"
-        )
-        _LOGGER.info(
-            f"Service called: apply_implied_coefficient for {unit_entity_id}{suffix} "
-            f"(coordinator={coord.entry.entry_id})"
-        )
-        return await coord.async_apply_implied_coefficient(
-            entity_id=unit_entity_id,
-            mode=mode,
-            dry_run=dry_run,
-            force=force,
-            days_back=days_back,
-            dimension=dimension,
-        )
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_APPLY_IMPLIED_COEFFICIENT,
-        handle_apply_implied_coefficient,
-        schema=SERVICE_SCHEMA_APPLY_IMPLIED_COEFFICIENT,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    # ------------------------------------------------------------------
-    # Tobit live-learner experimental services (#904 stage 3, storage v5)
-    # ------------------------------------------------------------------
-    async def handle_set_experimental_tobit_live_learner(call: ServiceCall):
-        """Toggle the master flag for the Tobit live-learner.
-
-        Default is True on 1.3.5+ via the load-time marker; this
-        handler exists so users can explicitly disable.  Disable
-        persists across restart because the marker is stamped both
-        at load-time and here — no path leaves it unset post-1.3.5.
-        ``confirm: true`` is required when enabling to guard against
-        accidental activation via copy-paste from documentation
-        snippets.
-        """
-        entity_id = call.data.get("entity_id")
-        enabled = bool(call.data["enabled"])
-        confirm = bool(call.data.get("confirm", False))
-        if enabled and not confirm:
-            # ServiceValidationError surfaces the message in HA's "Call
-            # Service" UI; raw ValueError was reported as a generic
-            # error and the rationale text never reached the user.
-            raise ServiceValidationError(
-                "set_experimental_tobit_live_learner: pass confirm=true "
-                "alongside enabled=true to acknowledge that the Tobit "
-                "learner replaces NLMS as primary writer for "
-                "plausibility-passing entities."
-            )
-        coord = _get_target_coordinator(hass, entity_id)
-        coord._experimental_tobit_live_learner = enabled
-        # Stamp the marker — guarantees this explicit user action
-        # commits regardless of whether the load-time flip happened
-        # to land between save cycles.  Belt-and-braces against the
-        # race where the user disables before async_load_data
-        # completes (handler set False, load reads missing-marker,
-        # load flips back to True): with the stamp here, a load
-        # following a service-disable observes marker=True and
-        # leaves the False intact.
-        coord._tobit_default_applied = True
-        scope_count = len(getattr(coord, "_tobit_live_entities", frozenset()))
-        scope_desc = (
-            "auto-mode (plausibility-gate decides per entity)"
-            if scope_count == 0
-            else f"scope-restricted to {scope_count} entities"
-        )
-        _LOGGER.info(
-            "Tobit live-learner master flag set to %s — %s",
-            enabled, scope_desc,
-        )
-        await coord._async_save_data(force=True)
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_SET_EXPERIMENTAL_TOBIT_LIVE_LEARNER,
-        handle_set_experimental_tobit_live_learner,
-        schema=SERVICE_SCHEMA_SET_EXPERIMENTAL_TOBIT_LIVE_LEARNER,
-    )
-
-    async def handle_set_tobit_live_entities(call: ServiceCall):
-        """Set the optional scope-override list for the Tobit live path.
-
-        Replaces the full list (not additive).  Empty list = auto-mode
-        (every eligible entity is candidate; plausibility-gate decides
-        per entity whether Tobit writes — noise loads filtered, real
-        VPs pass).  Non-empty list = scope-restrict to listed entities;
-        others stay on NLMS.  The plausibility-gate still applies
-        within the scope — explicit allow-listing does not bypass the
-        noise-load filter.  Stamps the marker for parity with the flag
-        handler.
-        """
-        entity_id = call.data.get("entity_id")
-        entities = list(call.data["entities"])
-        coord = _get_target_coordinator(hass, entity_id)
-        coord._tobit_live_entities = frozenset(entities)
-        coord._tobit_default_applied = True
-        _LOGGER.info(
-            "Tobit live-learner scope updated: %s",
-            ", ".join(sorted(entities)) if entities
-            else "auto-mode (empty list — plausibility-gate decides per entity)",
-        )
-        await coord._async_save_data(force=True)
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_SET_TOBIT_LIVE_ENTITIES,
-        handle_set_tobit_live_entities,
-        schema=SERVICE_SCHEMA_SET_TOBIT_LIVE_ENTITIES,
-    )
-
-    async def handle_reset_tobit_live_state(call: ServiceCall):
-        """Clear the running sufficient-statistic for one or all entities.
-
-        Without ``unit_entity_id``: clears state for all entities.
-        With ``unit_entity_id``: clears state for that single entity
-        only (both regimes).  Coefficient values in
-        ``solar_coefficients_per_unit`` are NOT touched — use
-        ``reset_solar_learning`` for that.  After this call the live
-        learner enters cold-start (NLMS-fallback fires until n_eff
-        ≥ TOBIT_MIN_NEFF rebuilds).
-        """
-        entity_id = call.data.get("entity_id")
-        unit_entity_id = call.data.get("unit_entity_id")
-        coord = _get_target_coordinator(hass, entity_id)
-        if unit_entity_id is None:
-            cleared = len(coord._tobit_sufficient_stats)
-            coord._tobit_sufficient_stats = {}
-            coord._nlms_shadow_coefficients = {}
-            _LOGGER.info(
-                "Tobit live-learner state cleared for %d entities (cold-start)",
-                cleared,
-            )
-        else:
-            coord._tobit_sufficient_stats.pop(unit_entity_id, None)
-            coord._nlms_shadow_coefficients.pop(unit_entity_id, None)
-            _LOGGER.info(
-                "Tobit live-learner state cleared for %s (cold-start)",
-                unit_entity_id,
-            )
-        await coord._async_save_data(force=True)
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_RESET_TOBIT_LIVE_STATE,
-        handle_reset_tobit_live_state,
-        schema=SERVICE_SCHEMA_RESET_TOBIT_LIVE_STATE,
-    )
-
-    # Register Backup Service
-    async def handle_backup_data(call: ServiceCall):
-        """Handle the backup data service call."""
-        entity_id = call.data.get("entity_id")
-        file_path = call.data.get("file_path")
-        _LOGGER.info(f"Service called to backup data to {file_path}")
-
-        coord = _get_target_coordinator(hass, entity_id)
-        await coord.async_backup_data(file_path)
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_BACKUP_DATA,
-        handle_backup_data,
-        schema=SERVICE_SCHEMA_BACKUP
-    )
-
-    # Register Restore Service
-    async def handle_restore_data(call: ServiceCall):
-        """Handle the restore data service call."""
-        entity_id = call.data.get("entity_id")
-        file_path = call.data.get("file_path")
-        _LOGGER.info(f"Service called to restore data from {file_path}")
-
-        coord = _get_target_coordinator(hass, entity_id)
-        await coord.async_restore_data(file_path)
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_RESTORE_DATA,
-        handle_restore_data,
-        schema=SERVICE_SCHEMA_RESTORE
-    )
-
-    # Register Replace Sensor Service
-    async def handle_replace_sensor(call: ServiceCall):
-        """Handle the replace sensor source service call."""
-        entity_id = call.data.get("entity_id")
-        old_id = call.data.get("old_entity_id")
-        new_id = call.data.get("new_entity_id")
-
-        if entity_id:
-            # Target a specific instance.
-            coord = _get_target_coordinator(hass, entity_id)
-            _LOGGER.info(f"Service called to replace sensor: {old_id} -> {new_id} (coordinator={coord.entry.entry_id})")
-            if await coord.async_replace_sensor_source(old_id, new_id):
-                _LOGGER.info(f"Reloading entry {coord.entry.entry_id} to apply sensor replacement.")
-                await hass.config_entries.async_reload(coord.entry.entry_id)
-        else:
-            # Legacy: try all instances.
-            entries_to_reload = []
-            _LOGGER.info(f"Service called to replace sensor: {old_id} -> {new_id} (all instances)")
-            for coord in _get_coordinators(hass):
-                if await coord.async_replace_sensor_source(old_id, new_id):
-                    entries_to_reload.append(coord.entry.entry_id)
-            for entry_id in entries_to_reload:
-                _LOGGER.info(f"Reloading entry {entry_id} to apply sensor replacement.")
-                await hass.config_entries.async_reload(entry_id)
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_REPLACE_SENSOR,
-        handle_replace_sensor,
-        schema=SERVICE_SCHEMA_REPLACE_SENSOR
-    )
-
-    # Register Compare Periods Service
-    async def handle_compare_periods(call: ServiceCall):
-        """Handle the compare periods service call."""
-        entity_id = call.data.get("entity_id")
-        p1_start = call.data.get("period_1_start")
-        p1_end = call.data.get("period_1_end")
-        p2_start = call.data.get("period_2_start")
-        p2_end = call.data.get("period_2_end")
-
-        _LOGGER.info(f"Service called to compare periods: {p1_start}-{p1_end} vs {p2_start}-{p2_end}")
-
-        coord = _get_target_coordinator(hass, entity_id)
-        await coord.async_compare_periods(p1_start, p1_end, p2_start, p2_end)
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_COMPARE_PERIODS,
-        handle_compare_periods,
-        schema=SERVICE_SCHEMA_COMPARE_PERIODS,
-    )
-
-    # Register Exit Cooldown Service
-    async def handle_exit_cooldown(call: ServiceCall):
-        """Handle the exit cooldown service call."""
-        entity_id = call.data.get("entity_id")
-        _LOGGER.info("Service called to exit auxiliary cooldown.")
-
-        coord = _get_target_coordinator(hass, entity_id)
-        await coord.async_exit_cooldown()
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_EXIT_COOLDOWN,
-        handle_exit_cooldown,
-        schema=vol.Schema({vol.Optional("entity_id"): cv.entity_id}),
-    )
-
-    # Register Calibrate Wind Thresholds Service
-    async def handle_calibrate_wind_thresholds(call: ServiceCall) -> dict:
-        """Handle the calibrate wind thresholds service call."""
-        entity_id = call.data.get("entity_id")
-        days = call.data.get("days", 60)
-
-        target_coordinator = _get_target_coordinator(hass, entity_id)
-        _LOGGER.debug("Handling calibrate_wind_thresholds for %d days (coordinator: %s)", days, target_coordinator.entry.entry_id)
-        result = target_coordinator.statistics.calibrate_wind_thresholds(days=days)
-        return result
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_CALIBRATE_WIND_THRESHOLDS,
-        handle_calibrate_wind_thresholds,
-        schema=SERVICE_SCHEMA_CALIBRATE_WIND,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    # Register Calibrate Balance Point Service (#1045).  Suggestion only:
-    # the balance point is config-entry data and is changed in the
-    # reconfigure flow, never written by this service.
-    async def handle_calibrate_balance_point(call: ServiceCall) -> dict:
-        """Handle the calibrate balance point service call."""
-        from .balance_point import calibrate_balance_point, model_snapshot
-
-        target_coordinator = _get_target_coordinator(hass, call.data.get("entity_id"))
-        _LOGGER.debug(
-            "Handling calibrate_balance_point (coordinator: %s)",
-            target_coordinator.entry.entry_id,
-        )
-        # A year of daily fits over a (cp, shift, carry-over) grid takes
-        # a few seconds (several times more on small hardware): run it off the event loop,
-        # on copies taken here so the coordinator cannot mutate them mid-fit.
-        snapshot = model_snapshot(target_coordinator)
-        return await hass.async_add_executor_job(
-            calibrate_balance_point, target_coordinator, snapshot
-        )
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_CALIBRATE_BALANCE_POINT,
-        handle_calibrate_balance_point,
-        schema=SERVICE_SCHEMA_CALIBRATE_BALANCE_POINT,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    # Heat-source type per unit (heat_source.py).  The classification also
-    # runs in the background after midnight, weekly; this runs it now.
-    async def handle_classify_heat_sources(call: ServiceCall) -> dict:
-        """Handle the classify heat sources service call."""
-        coord = _get_target_coordinator(hass, call.data.get("entity_id"))
-        return await coord.async_classify_heat_sources()
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_CLASSIFY_HEAT_SOURCES,
-        handle_classify_heat_sources,
-        schema=SERVICE_SCHEMA_CLASSIFY_HEAT_SOURCES,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    async def handle_set_heat_source_type(call: ServiceCall) -> dict:
-        """Handle the set heat source type service call (``auto`` clears)."""
-        coord = _get_target_coordinator(hass, call.data.get("entity_id"))
-        try:
-            return await coord.async_set_heat_source_type(
-                call.data["unit_entity_id"], call.data["heat_source_type"],
-            )
-        except ValueError as err:
-            raise ServiceValidationError(str(err)) from err
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_SET_HEAT_SOURCE_TYPE,
-        handle_set_heat_source_type,
-        schema=SERVICE_SCHEMA_SET_HEAT_SOURCE_TYPE,
-        supports_response=SupportsResponse.OPTIONAL,
-    )
-
-    # Register Calibrate Unit Thresholds Service
-    async def handle_calibrate_unit_thresholds(call: ServiceCall) -> dict:
-        """Handle the calibrate unit thresholds service call.
-
-        Recomputes per-unit min-base thresholds from dark-hour actuals.
-        Safe to call anytime; thresholds update in-place and are persisted
-        on the next storage save.  Returns the same diagnostic dict that
-        startup calibration logs.
-        """
-        entity_id = call.data.get("entity_id")
-        days = call.data.get("days", 30)
-
-        target_coordinator = _get_target_coordinator(hass, entity_id)
-        _LOGGER.debug(
-            "Handling calibrate_unit_thresholds for %d days (coordinator: %s)",
-            days, target_coordinator.entry.entry_id,
-        )
-        result = target_coordinator._calibrate_per_unit_min_base_thresholds(
-            sample_days=days,
-        )
-        if result.get("status") == "ok" and (
-            result.get("updated") or result.get("rejected")
-        ):
-            await target_coordinator._async_save_data(force=True)
-        return result
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_CALIBRATE_UNIT_THRESHOLDS,
-        handle_calibrate_unit_thresholds,
-        schema=SERVICE_SCHEMA_CALIBRATE_UNIT_THRESHOLDS,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    # Register Calibrate Inertia Service
-    async def handle_calibrate_inertia(call: ServiceCall) -> dict:
-        """Handle the calibrate inertia service call."""
-        entity_id = call.data.get("entity_id")
-        days = call.data.get("days", 30)
-        centered = call.data.get("centered_energy_average", False)
-        test_asymmetric = call.data.get("test_asymmetric", False)
-        test_delta_t_scaling = call.data.get("test_delta_t_scaling", False)
-        test_exponential_kernel = call.data.get("test_exponential_kernel", False)
-
-        target_coordinator = _get_target_coordinator(hass, entity_id)
-        _LOGGER.debug("Handling calibrate_inertia for %d days (coordinator: %s)", days, target_coordinator.entry.entry_id)
-        result = target_coordinator.statistics.calibrate_inertia(days=days, centered_energy_average=centered, test_asymmetric=test_asymmetric, test_delta_t_scaling=test_delta_t_scaling, test_exponential_kernel=test_exponential_kernel)
-        return result
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_CALIBRATE_INERTIA,
-        handle_calibrate_inertia,
-        schema=SERVICE_SCHEMA_CALIBRATE_INERTIA,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    # Register Get Forecast Service
-    async def handle_get_forecast(call: ServiceCall) -> dict:
-        """Handle the get forecast service call.
-
-        When ``isolate_sensor`` is provided, the returned forecast represents
-        only that sensor's share of the building total — computed as
-        ``max(0, global − Σ per_unit for all *other* sensors)``.  This is the
-        demand signal that an MPC solver needs: the portion of heat loss that
-        the target unit must cover after all other units have contributed their
-        predicted share.
-        """
-        entity_id = call.data.get("entity_id")
-        days = call.data.get("days", 1)
-        isolate_sensor = call.data.get("isolate_sensor")
-        human_readable = call.data.get("human_readable", False)
-
-        target_coordinator = _get_target_coordinator(hass, entity_id)
-        _LOGGER.debug("Handling get_forecast for %d days (coordinator: %s)", days, target_coordinator.entry.entry_id)
-
-        now = dt_util.now()
-        start_time = now
-        end_time = now + timedelta(days=days)
-
-        result = target_coordinator.forecast.get_hourly_forecast(start_time, end_time)
-
-        if isolate_sensor and isolate_sensor in target_coordinator.energy_sensors:
-            # Subtraction-based forecast isolation: the global prediction
-            # includes all units.  Subtract predicted contributions from every
-            # unit *except* the target to isolate the target's demand.
-            for hour_entry in result:
-                breakdown = hour_entry.get("unit_breakdown", {})
-                other_sum = sum(
-                    stats.get("net_kwh", 0.0)
-                    for sid, stats in breakdown.items()
-                    if sid != isolate_sensor
-                )
-                isolated = max(0.0, hour_entry["kwh"] - other_sum)
-                hour_entry["kwh"] = round(isolated, 2)
-                hour_entry["isolated_for"] = isolate_sensor
-                hour_entry["subtracted_kwh"] = round(other_sum, 2)
-
-        if human_readable:
-            return _build_human_readable_forecast(hass, result)
-
-        return {"forecast": result}
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_GET_FORECAST,
-        handle_get_forecast,
-        schema=SERVICE_SCHEMA_GET_FORECAST,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    # Register Diagnose Model Service
-    async def handle_diagnose_model(call: ServiceCall) -> dict:
-        """Handle the diagnose model service call."""
-        entity_id = call.data.get("entity_id")
-        days = call.data.get("days", 30)
-        coord = _get_target_coordinator(hass, entity_id)
-        _LOGGER.info(f"Service called: diagnose_model (days={days}, coordinator={coord.entry.entry_id})")
-        return coord.diagnose_model(days_back=days)
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_DIAGNOSE_MODEL,
-        handle_diagnose_model,
-        schema=SERVICE_SCHEMA_DIAGNOSE,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    # Register Diagnose Solar Service
-    SERVICE_SCHEMA_DIAGNOSE_SOLAR = vol.Schema({
-        vol.Optional("entity_id"): cv.entity_id,
-        vol.Optional("days", default=30): vol.All(vol.Coerce(int), vol.Range(min=1, max=365)),
-        vol.Optional("apply_battery_decay", default=False): bool,
-    })
-
-    async def handle_diagnose_solar(call: ServiceCall) -> dict:
-        """Handle the diagnose solar service call."""
-        entity_id = call.data.get("entity_id")
-        days = call.data.get("days", 30)
-        apply_decay = call.data.get("apply_battery_decay", False)
-        coord = _get_target_coordinator(hass, entity_id)
-        _LOGGER.info(f"Service called: diagnose_solar (days={days}, apply_battery_decay={apply_decay}, coordinator={coord.entry.entry_id})")
-        return coord.diagnose_solar(days_back=days, apply_battery_decay=apply_decay)
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_DIAGNOSE_SOLAR,
-        handle_diagnose_solar,
-        schema=SERVICE_SCHEMA_DIAGNOSE_SOLAR,
-        supports_response=SupportsResponse.ONLY,
-    )
+    async_follow_sensor_renames(hass, entry)
+    async_delete_sensor_issues(hass, entry.entry_id, keep=coordinator.energy_sensors)
 
     return True
 
@@ -1648,46 +1560,23 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         coordinator = hass.data[DOMAIN].pop(entry.entry_id)
 
+        # Work on the archive finishes first; nothing is written to it after.
+        async with coordinator._archive.lock:
+            coordinator._archive.closed = True
+
         # Ensure final save before unload
         await coordinator._async_save_data()
 
         # Unregister services if this is the last entry
         if not hass.data[DOMAIN]:
-            hass.services.async_remove(DOMAIN, SERVICE_IMPORT_CSV)
-            hass.services.async_remove(DOMAIN, SERVICE_EXPORT_CSV)
-            hass.services.async_remove(DOMAIN, SERVICE_RESET_LEARNING)
-            hass.services.async_remove(DOMAIN, SERVICE_RESET_UNIT_LEARNING)
-            hass.services.async_remove(DOMAIN, SERVICE_RESET_FORECAST_ACCURACY)
-            hass.services.async_remove(DOMAIN, SERVICE_BACKUP_DATA)
-            hass.services.async_remove(DOMAIN, SERVICE_RESTORE_DATA)
-            hass.services.async_remove(DOMAIN, SERVICE_REPLACE_SENSOR)
-            hass.services.async_remove(DOMAIN, SERVICE_COMPARE_PERIODS)
-            hass.services.async_remove(DOMAIN, SERVICE_EXIT_COOLDOWN)
-            hass.services.async_remove(DOMAIN, SERVICE_GET_FORECAST)
-            hass.services.async_remove(DOMAIN, SERVICE_CALIBRATE_INERTIA)
-            hass.services.async_remove(DOMAIN, SERVICE_CALIBRATE_WIND_THRESHOLDS)
-            hass.services.async_remove(DOMAIN, SERVICE_CALIBRATE_BALANCE_POINT)
-            hass.services.async_remove(DOMAIN, SERVICE_CLASSIFY_HEAT_SOURCES)
-            hass.services.async_remove(DOMAIN, SERVICE_SET_HEAT_SOURCE_TYPE)
-            hass.services.async_remove(DOMAIN, SERVICE_RESET_SOLAR_LEARNING)
-            hass.services.async_remove(DOMAIN, SERVICE_RETRAIN_FROM_HISTORY)
-            hass.services.async_remove(DOMAIN, SERVICE_RETRAIN_UNIT_FROM_HISTORY)
-            # Diagnose surfaces
-            hass.services.async_remove(DOMAIN, SERVICE_DIAGNOSE_MODEL)
-            hass.services.async_remove(DOMAIN, SERVICE_DIAGNOSE_SOLAR)
-            # Per-unit threshold calibration (#871)
-            hass.services.async_remove(DOMAIN, SERVICE_CALIBRATE_UNIT_THRESHOLDS)
-            # Solar coefficient on-demand fitters (#884, #904)
-            hass.services.async_remove(DOMAIN, SERVICE_BATCH_FIT_SOLAR)
-            hass.services.async_remove(DOMAIN, SERVICE_BATCH_FIT_SOLAR_4D)
-            hass.services.async_remove(DOMAIN, SERVICE_FIT_SOLAR_OBSTRUCTION)
-            hass.services.async_remove(DOMAIN, SERVICE_APPLY_OBSTRUCTION_GATE)
-            hass.services.async_remove(DOMAIN, SERVICE_APPLY_IMPLIED_COEFFICIENT)
-            # Tobit live-learner controls (#904 stage 3)
-            hass.services.async_remove(
-                DOMAIN, SERVICE_SET_EXPERIMENTAL_TOBIT_LIVE_LEARNER
-            )
-            hass.services.async_remove(DOMAIN, SERVICE_SET_TOBIT_LIVE_ENTITIES)
-            hass.services.async_remove(DOMAIN, SERVICE_RESET_TOBIT_LIVE_STATE)
+            for name, *_ in SERVICES:
+                hass.services.async_remove(DOMAIN, name)
 
+    # No repair issue is deleted here: this also runs on every reload, and
+    # deleting an issue forgets that the user has ignored it.
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Clean up after a config entry the user has deleted."""
+    async_delete_sensor_issues(hass, entry.entry_id)

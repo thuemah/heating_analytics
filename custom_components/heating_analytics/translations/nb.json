@@ -1,7 +1,7 @@
 {
   "config": {
     "error": {
-      "sensor_swap_detected": "Det ser ut som du prøver å bytte ut en sensor. Angre denne endringen og bruk tjenestekallet 'Heating Analytics: Replace Sensor' i stedet — det er den eneste måten å bevare innlært historikk for den fjernede sensoren.",
+      "sensor_swap_detected": "Det ser ut som du prøver å bytte ut en sensor. Angre denne endringen og bruk tjenestekallet 'Heating Analytics: Bytt ut sensor' i stedet — det er den eneste måten å bevare innlært historikk for den fjernede sensoren.",
       "weather_entity_required": "Værtjeneste er påkrevd.",
       "weather_entity_not_found": "Valgt værtjeneste ble ikke funnet.",
       "weather_missing_temperature": "Valgt værtjeneste leverer ikke nåværende temperatur. Velg en annen værtjeneste eller koble til en dedikert utetemperatursensor.",
@@ -93,7 +93,7 @@
           "solar_redistribution_tau_hours": "Tidskonstant (timer) for eksponentialkjernen som omfordeler sol-halen. Større τ sprer mer vekt til eldre lag; mindre τ konsentrerer vekten på siste time. Standard 2.0 t gir en balansert 3-timers hale. Aktiv kun når α > 0.",
           "csv_auto_logging": "Skriv detaljerte time- og dagslgger til CSV-filer for ekstern analyse.",
           "max_energy_delta": "Timesverdier over denne grensen (kWh) ignoreres for å hindre sensorfeil i å ødelegge modellen.",
-          "hourly_log_retention_days": "Antall dager med timeoppløsning som beholdes. Lengre oppbevaring gir bedre sesongbasert retrening og dypere diagnostikk. 90 dager er konservativt (anbefalt for Raspberry Pi); 365 dager bruker ca. 9 MB lagringsplass. Å redusere denne verdien sletter permanent timesdata utover den nye grensen — daglige oppsummeringer påvirkes ikke."
+          "hourly_log_retention_days": "Hvor lenge dataene for hver enkelt time beholdes. Retrening og kalibrering bygger på dem. Med 90, 180 eller 365 dager slettes eldre timer for godt, også når du velger færre dager enn før. Med Arkiv slettes ingenting: Gamle timer flyttes til små, komprimerte filer, omtrent 1–2 MB per år, og brukes automatisk når en beregning ser lenger tilbake. Arkiv holder også hovedfilen liten. Den skrives på nytt hver time; med 12 energisensorer er den rundt 39 MB ved 365 dager, og på det meste rundt 17 MB med Arkiv. Færre sensorer tar mindre plass. Går du fra Arkiv til et antall dager, beholdes arkivfilene. Daglige oppsummeringer beholdes alltid."
         }
       },
       "feature_config": {
@@ -139,7 +139,7 @@
         "data_description": {
           "name": "Et navn for denne integrasjonsinstansen.",
           "weather_entity": "Brukes til prognoser, vinddata og som reservekilde for temperatur.",
-          "energy_sensors": "Legg til nye varmeenheter eller fjern gamle permanent. Bruk ikke dette feltet til å bytte ut en ødelagt eller omdøpt sensor — å fjerne og legge til sensorer på nytt sletter innlært historikk. Bruk tjenestekallet 'Heating Analytics: Replace Sensor' for det i stedet.",
+          "energy_sensors": "Legg til nye varmeenheter eller fjern gamle permanent. Bruk ikke dette feltet til å bytte ut en ødelagt eller omdøpt sensor — å fjerne og legge til sensorer på nytt sletter innlært historikk. Bruk tjenestekallet 'Heating Analytics: Bytt ut sensor' for det i stedet.",
           "outdoor_temp_sensor": "Anbefales. En lokal sensor forbedrer nøyaktigheten. Hvis feltet er tomt, brukes værtjenestens nåværende temperatur som reserve.",
           "ghi_sensor": "Valgfritt. En lokal pyranometer eller skrapet værstasjon-verdi som rapporterer Global Horisontal Innstråling i W/m². Logges per time og vises i ghi_signal_agreement-diagnostikken for å validere den cloud_coverage-baserte sol-modellen mot en uavhengig måling. Påvirker ikke modellen før evidens fra diagnostikken rettferdiggjør pipeline-integrasjon."
         }
@@ -211,7 +211,7 @@
           "experimental_4d_primary": "4D-modellen skiller direkte og diffust sollys, noe som er mer nøyaktig — men bare hvis værleverandøren din faktisk leverer disse dataene. Der de mangler, utledes verdiene fra skydekket, og 3D-modellen er det beste valget. Kjør tjenesten «diagnose_solar» og se på «four_d_readiness» for å finne ut hvor din installasjon står. Det er trygt å bytte begge veier: begge modellene fortsetter å lære parallelt.",
           "csv_auto_logging": "Skriv detaljerte time- og dagslgger til CSV-filer for ekstern analyse.",
           "max_energy_delta": "Timesverdier over denne grensen (kWh) ignoreres for å hindre sensorfeil i å ødelegge modellen.",
-          "hourly_log_retention_days": "Antall dager med timeoppløsning som beholdes. Lengre oppbevaring gir bedre sesongbasert retrening og dypere diagnostikk. 90 dager er konservativt (anbefalt for Raspberry Pi); 365 dager bruker ca. 9 MB lagringsplass. Å redusere denne verdien sletter permanent timesdata utover den nye grensen — daglige oppsummeringer påvirkes ikke."
+          "hourly_log_retention_days": "Hvor lenge dataene for hver enkelt time beholdes. Retrening og kalibrering bygger på dem. Med 90, 180 eller 365 dager slettes eldre timer for godt, også når du velger færre dager enn før. Med Arkiv slettes ingenting: Gamle timer flyttes til små, komprimerte filer, omtrent 1–2 MB per år, og brukes automatisk når en beregning ser lenger tilbake. Arkiv holder også hovedfilen liten. Den skrives på nytt hver time; med 12 energisensorer er den rundt 39 MB ved 365 dager, og på det meste rundt 17 MB med Arkiv. Færre sensorer tar mindre plass. Går du fra Arkiv til et antall dager, beholdes arkivfilene. Daglige oppsummeringer beholdes alltid."
         }
       },
       "reconfigure_feature_config": {
@@ -252,17 +252,802 @@
   "issues": {
     "dni_dhi_outage": {
       "title": "Solinnstrålingsdata er ikke lenger tilgjengelig",
-      "description": "4D-solmodellen er slått på for **{name}**, men værleverandøren din har sluttet å levere direkte og diffus innstråling. Bare {real_hours} av de siste {hours} dagslystimene hadde det.\n\nUten disse dataene utledes de to verdiene fra én enkelt skydekkeprosent, og på det grunnlaget er 4D-modellen mindre nøyaktig enn den enklere modellen den erstattet. Prediksjonene dine kjører fortsatt, men på den svakere modellen.\n\nVil du bytte tilbake til 3D-solmodellen? Ingenting går tapt — 4D-modellen fortsetter å lære i bakgrunnen, og du kan bytte tilbake når leverandøren din begynner å levere innstråling igjen.",
       "fix_flow": {
         "step": {
           "confirm": {
             "title": "Bytt tilbake til 3D-solmodellen",
-            "description": "Dette slår av 4D-solmodellen og laster integrasjonen på nytt. Lærte data beholdes."
+            "description": "4D-solmodellen er slått på for **{name}**, men værleverandøren din har sluttet å levere direkte og diffus innstråling. Bare {real_hours} av de siste {hours} dagslystimene hadde det.\n\nUten disse dataene utledes de to verdiene fra én enkelt skydekkeprosent, og på det grunnlaget er 4D-modellen mindre nøyaktig enn den enklere modellen den erstattet. Prediksjonene dine kjører fortsatt, men på den svakere modellen.\n\nBekreft for å bytte tilbake til 3D-solmodellen og laste integrasjonen på nytt. Ingenting av det som er lært, går tapt: 4D-modellen fortsetter å lære i bakgrunnen, og du kan bytte tilbake når leverandøren leverer innstråling igjen."
           }
         },
         "abort": {
           "entry_not_found": "Denne installasjonen ble ikke funnet, så ingenting ble endret. Den kan ha blitt fjernet etter at varselet dukket opp. Varselet kan trygt lukkes."
         }
+      }
+    },
+    "energy_sensor_missing": {
+      "title": "Energisensoren finnes ikke lenger: {sensor}",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Energisensoren finnes ikke lenger",
+            "description": "**{sensor}** er satt opp som energisensor i **{name}**, men finnes ikke lenger i Home Assistant. Det er ikke registrert noe fra den siden {since}.\n\nSå lenge den er borte, lærer ikke enheten, og forbruket mangler i totalen. Hvis enheten til vanlig står for minst 10 % av det forventede forbruket, settes også læringen for hele huset på pause.\n\n**Dette kan du gjøre**\n\n- **Har du en erstatning?** Velg den i neste steg. Det enheten har lært, blir beholdt.\n- **Vil du ikke ha med enheten lenger?** Fjern sensoren under *Rekonfigurer* på integrasjonen. Da slettes det enheten har lært.\n- **Er enheten bare ute av bruk for sesongen?** Sett *Mode* for enheten til `off`.\n- **Vil du bare skjule varselet?** Ignorer det. Det endrer ikke noe annet: Læringen står fortsatt på pause som beskrevet over. Kommer sensoren tilbake og blir borte igjen senere, får du et nytt varsel.\n\nVarselet forsvinner av seg selv når sensoren er tilbake.",
+            "menu_options": {
+              "replace": "Velg en ny sensor",
+              "ignore": "Ignorer"
+            }
+          },
+          "replace": {
+            "title": "Velg en ny sensor",
+            "description": "Den nye sensoren tar over for **{sensor}** i **{name}**. Det enheten har lært og innstillingene dens beholdes, og integrasjonen lastes på nytt.",
+            "data": {
+              "new_entity_id": "Ny sensor"
+            }
+          }
+        },
+        "error": {
+          "already_configured": "Denne sensoren er allerede i bruk i integrasjonen. Velg en annen.",
+          "entity_not_found": "Home Assistant har ingen verdi for denne sensoren. Sjekk at den finnes og er aktivert.",
+          "replace_failed": "Sensoren kunne ikke byttes, og ingenting ble endret. Se loggen i Home Assistant for årsaken."
+        },
+        "abort": {
+          "entry_not_found": "Denne installasjonen finnes ikke lenger, så ingenting ble endret.",
+          "already_resolved": "Varselet gjelder ikke lenger. Sensoren er tilbake, eller integrasjonen bruker den ikke lenger.",
+          "issue_ignored": "Varselet er ignorert. Læringen for enheten står fortsatt på pause, og læringen for hele huset også hvis enheten til vanlig står for minst 10 % av det forventede forbruket. Er enheten bare ikke i bruk, sett heller *Mode* for den til `off`.",
+          "not_loaded": "Integrasjonen kjører ikke akkurat nå, så sensoren kunne ikke byttes. Sjekk at den er aktivert, og prøv igjen."
+        }
+      }
+    },
+    "energy_sensor_unavailable": {
+      "title": "Energisensoren har sluttet å rapportere: {sensor}",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Energisensoren har sluttet å rapportere",
+            "description": "**{sensor}** i **{name}** har ingen verdi. Det er ikke registrert noe fra den siden {since}. Apparatet kan være frakoblet, eller sensoren kan være deaktivert i Home Assistant.\n\nSå lenge den er borte, lærer ikke enheten, og forbruket mangler i totalen. Hvis enheten til vanlig står for minst 10 % av det forventede forbruket, settes også læringen for hele huset på pause.\n\n**Dette kan du gjøre**\n\n- **Har du en erstatning?** Velg den i neste steg. Det enheten har lært, blir beholdt.\n- **Vil du ikke ha med enheten lenger?** Fjern sensoren under *Rekonfigurer* på integrasjonen. Da slettes det enheten har lært.\n- **Er enheten bare ute av bruk for sesongen?** Sett *Mode* for enheten til `off`.\n- **Vil du bare skjule varselet?** Ignorer det. Det endrer ikke noe annet: Læringen står fortsatt på pause som beskrevet over. Kommer sensoren tilbake og blir borte igjen senere, får du et nytt varsel.\n\nVarselet forsvinner av seg selv når sensoren er tilbake.",
+            "menu_options": {
+              "replace": "Velg en ny sensor",
+              "ignore": "Ignorer"
+            }
+          },
+          "replace": {
+            "title": "Velg en ny sensor",
+            "description": "Den nye sensoren tar over for **{sensor}** i **{name}**. Det enheten har lært og innstillingene dens beholdes, og integrasjonen lastes på nytt.",
+            "data": {
+              "new_entity_id": "Ny sensor"
+            }
+          }
+        },
+        "error": {
+          "already_configured": "Denne sensoren er allerede i bruk i integrasjonen. Velg en annen.",
+          "entity_not_found": "Home Assistant har ingen verdi for denne sensoren. Sjekk at den finnes og er aktivert.",
+          "replace_failed": "Sensoren kunne ikke byttes, og ingenting ble endret. Se loggen i Home Assistant for årsaken."
+        },
+        "abort": {
+          "entry_not_found": "Denne installasjonen finnes ikke lenger, så ingenting ble endret.",
+          "already_resolved": "Varselet gjelder ikke lenger. Sensoren er tilbake, eller integrasjonen bruker den ikke lenger.",
+          "issue_ignored": "Varselet er ignorert. Læringen for enheten står fortsatt på pause, og læringen for hele huset også hvis enheten til vanlig står for minst 10 % av det forventede forbruket. Er enheten bare ikke i bruk, sett heller *Mode* for den til `off`.",
+          "not_loaded": "Integrasjonen kjører ikke akkurat nå, så sensoren kunne ikke byttes. Sjekk at den er aktivert, og prøv igjen."
+        }
+      }
+    },
+    "off_unit_in_use": {
+      "title": "Enheten er satt til av, men bruker strøm: {sensor}",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Enheten er satt til av, men bruker strøm",
+            "description": "*Mode* for **{sensor}** i **{name}** er `off`, men enheten brukte omtrent **{kwh} kWh** per dag fra {first_day} til {last_day}.\n\nSå lenge *Mode* er `off`, blir forbruket verken lært eller forventet, så det vises som merforbruk.\n\n**Dette kan du gjøre**\n\n- **Varmer eller kjøler enheten boligen?** Velg riktig modus nedenfor. Da lærer enheten fra nå av. Timer som allerede er logget som `off`, blir ikke lært i etterkant.\n- **Brukes den til gjester eller varmtvann?** Velg heller den modusen på *Mode*-entiteten til enheten.\n- **Er det en automasjon som setter modusen?** Rett automasjonen også, for eksempel en som er laget med blueprinten *Climate State Sync*. Ellers setter den modusen tilbake til `off`.\n- **Vil du bare skjule varselet?** Ignorer det. Da er det skjult til enheten har sluttet å bruke strøm eller modusen er endret. Skjer det igjen etter det, får du et nytt varsel.\n\nVarselet forsvinner av seg selv når modusen endres, eller når enheten nesten ikke har brukt strøm på tre dager.",
+            "menu_options": {
+              "set_heating": "Sett modusen til oppvarming",
+              "set_cooling": "Sett modusen til kjøling",
+              "ignore": "Ignorer"
+            }
+          }
+        },
+        "abort": {
+          "entry_not_found": "Denne installasjonen finnes ikke lenger, så ingenting ble endret.",
+          "already_resolved": "Varselet gjelder ikke lenger, så ingenting ble endret. Modusen er ikke lenger `off`, enheten har sluttet å bruke strøm, eller integrasjonen bruker ikke sensoren lenger.",
+          "issue_ignored": "Varselet er ignorert. Forbruket til enheten blir fortsatt verken lært eller forventet så lenge modusen er `off`.",
+          "not_loaded": "Integrasjonen kjører ikke akkurat nå, så modusen kunne ikke endres. Sjekk at den er aktivert, og prøv igjen."
+        }
+      }
+    },
+    "invalid_mark_open": {
+      "title": "Målerverdier er fortsatt merket som ugyldige: {sensor}",
+      "description": "Verdiene fra **{sensor}** i **{name}** er merket som ugyldige fra {since}, og merket har ingen slutt.\n\nSå lenge det står åpent, læres ingenting av enheten. Er enheten 10 % eller mer av huset, læres heller ingenting for hele huset.\n\n**Dette kan du gjøre**\n\n- **Viser måleren riktig igjen?** Gå til *Utviklerverktøy → Handlinger* og kjør *Fjern merket for ugyldige målerverdier*. Velg sensoren, og sett *Fra* til da verdiene ble riktige igjen. Timene med feil forblir da merket. Lar du *Fra* stå tom, fjernes alle merker på sensoren.\n- **Har du fått ny måler?** Kjør *Bytt ut sensor*. Merket avsluttes da av seg selv.\n- **Har du fjernet sensoren fra integrasjonen?** Kjør *Fjern merket for ugyldige målerverdier* med *Fra* satt til da du fjernet den. Inntil da teller merket fortsatt for huset.\n- **Viser måleren fortsatt feil?** Ignorer varselet. Det holder seg skjult så lenge dette merket står åpent."
+    },
+    "archive_write_failed": {
+      "title": "Gamle timer kan ikke arkiveres",
+      "description": "**{name}** klarte ikke å flytte gamle timer til arkivet, og har prøvd mer enn én gang. Ingenting er tapt: Timene blir liggende i hovedfilen og brukes fortsatt, men filen vokser til arkivet virker igjen.\n\nDen vanligste årsaken er at disken er full eller skrivebeskyttet. Frigjør plass, og sjekk at Home Assistant kan skrive til mappen `{folder}` i konfigurasjonsmappen.\n\nFeilen var: `{error}`\n\nDet gjøres et nytt forsøk hver time, og varselet forsvinner av seg selv når et av dem lykkes."
+    },
+    "archive_unreadable": {
+      "title": "Arkivfiler kan ikke leses",
+      "description": "**{name}** kan ikke bruke disse filene i timearkivet:\n\n{files}\n\n- **En fil oppkalt etter en måned:** Timene i den er ikke med når en beregning ser så langt tilbake.\n- **En fil som heter `edit`:** Den noterer en senere endring av eldre timer, som regel at du har byttet en sensor. Til den er tilbake, har disse timene fortsatt den gamle sensorens navn, og enhetens historikk fra før byttet brukes ikke.\n\nResten av arkivet brukes som vanlig.\n\n**Dette kan du gjøre**\n\n- **Er en fil skadet?** Hent den samme filen ut av en sikkerhetskopi av Home Assistant, og legg den i mappen `{folder}` i konfigurasjonsmappen. Filene endres aldri etter at de er skrevet, så enhver kopi som har filen, kan brukes. Start deretter Home Assistant på nytt.\n- **Har du gått tilbake til en eldre versjon av integrasjonen?** Da kan filene være skrevet av den nyere. Oppdater igjen.\n- **Har du ikke filen lenger?** Slett den hvis den fortsatt ligger der, eller ignorer varselet. Alt annet virker uten den.\n\nLoggen i Home Assistant sier hva som er galt med hver fil. Hvis en fil fortsatt ikke kan leses, kommer varselet tilbake neste gang en beregning trenger den."
+    }
+  },
+  "services": {
+    "import_from_csv": {
+      "name": "Importer fra CSV",
+      "description": "Legger historiske timer fra en CSV-fil inn i historikken, og lærer modellen av dem hvis du vil. Timer som alt er logget, beholdes.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal importeres til. La stå tom for å bruke den første."
+        },
+        "file_path": {
+          "name": "Filsti",
+          "description": "Absolutt filsti til CSV-filen. Må ligge i konfigurasjonsmappen til Home Assistant eller i en mappe som står i `allowlist_external_dirs`."
+        },
+        "column_mapping": {
+          "name": "Kolonnekobling",
+          "description": "Hvilken kolonne i filen som har hver verdi: `timestamp`, `temperature`, `energy`, `wind_speed`, `wind_gust`, `cloud_coverage`, `is_auxiliary`, `direct_normal_irradiance`, `diffuse_radiation`. `timestamp` og `temperature` må være med for å importere forbruk. Uten `energy` legger filen bare vær til timer som alt er logget."
+        },
+        "update_model": {
+          "name": "Lær modellen",
+          "description": "På: de importerte timene lærer også opp modellen. Av: de går bare inn i historikken og grafene, og det modellen har lært, røres ikke."
+        }
+      }
+    },
+    "export_to_csv": {
+      "name": "Eksporter til CSV",
+      "description": "Skriver døgnhistorikken eller timeloggen til en CSV-fil.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal eksporteres fra. La stå tom for å bruke den første."
+        },
+        "file_path": {
+          "name": "Filsti",
+          "description": "Absolutt filsti til filen som skal skrives, for eksempel `/config/heating.csv`. Må ligge i konfigurasjonsmappen til Home Assistant eller i en mappe som står i `allowlist_external_dirs`."
+        },
+        "export_type": {
+          "name": "Data",
+          "description": "Døgnhistorikk eller timelogg."
+        }
+      }
+    },
+    "retrain_from_history": {
+      "name": "Lær modellen på nytt fra historikken",
+      "description": "Spiller timeloggen av på nytt gjennom læringsreglene med innstillingene du har nå, for eksempel etter at du har endret balansepunkt, termisk treghet eller vindgrense. Det er aldri nødvendig: modellen tilpasser seg selv etter hvert som nye timer kommer inn. Kjør en forhåndsvisning først.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal læres på nytt. La stå tom for å bruke den første."
+        },
+        "days_back": {
+          "name": "Dager tilbake",
+          "description": "Bruk bare de siste dagene av timeloggen. La stå tom for hele, opptil 365 dager."
+        },
+        "reset_first": {
+          "name": "Tøm modellen først",
+          "description": "Av: avspillingen justerer det modellen kan. På: alt som er lært, slettes og bygges opp igjen fra timeloggen alene. Temperaturer som ikke finnes i loggen, ofte de kaldeste dagene, går da tapt."
+        },
+        "dry_run": {
+          "name": "Bare forhåndsvis",
+          "description": "Kjører den samme læringen på en kopi og lagrer ingenting. Svaret viser hva som ville blitt endret i modellen og i prognosene for de siste 30 dagene."
+        },
+        "experimental_cop_smear": {
+          "name": "Fordel døgn etter varmepumpens virkningsgrad (eksperimentelt)",
+          "description": "Bare for daglig læring (Track B) med Heat Pump MPC-integrasjonen installert: fordeler hvert døgn på timene etter varmepumpens virkningsgrad i stedet for jevnt."
+        }
+      },
+      "sections": {
+        "more_options": {
+          "name": "Flere valg"
+        }
+      }
+    },
+    "retrain_unit_from_history": {
+      "name": "Lær én enhet på nytt fra historikken",
+      "description": "Spiller av timeloggen på nytt for modellen til én enhet. Modellen for hele huset, og enhetens verdier for sol og hjelpevarme, blir som før.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "unit_entity_id": {
+          "name": "Energisensor",
+          "description": "Enheten som skal læres på nytt."
+        },
+        "reset_first": {
+          "name": "Tøm enheten først",
+          "description": "Av: avspillingen justerer det som er lært. På: enhetens modell slettes og bygges opp igjen fra timeloggen alene."
+        },
+        "dry_run": {
+          "name": "Bare forhåndsvis",
+          "description": "Viser hva som ville blitt endret, uten å lagre noe."
+        },
+        "days_back": {
+          "name": "Dager tilbake",
+          "description": "Bruk bare de siste dagene av timeloggen. La stå tom for hele, opptil 365 dager."
+        }
+      }
+    },
+    "reset_learning_data": {
+      "name": "Nullstill læringen",
+      "description": "Sletter alt modellen har lært, for alle enheter. Historikk og innstillinger beholdes. Dette kan ikke angres, så ta en sikkerhetskopi først.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal nullstilles. La stå tom for å bruke den første."
+        }
+      }
+    },
+    "reset_forecast_accuracy": {
+      "name": "Nullstill prognosetreffsikkerhet",
+      "description": "Sletter oversikten over hvor godt prognosene har truffet. Energihistorikk og modell beholdes.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal nullstilles. La stå tom for å bruke den første."
+        }
+      }
+    },
+    "backup_data": {
+      "name": "Ta sikkerhetskopi",
+      "description": "Lagrer den lærte modellen, historikken og modusen til hver enhet i en JSON-fil.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal sikkerhetskopieres. La stå tom for å bruke den første."
+        },
+        "file_path": {
+          "name": "Filsti",
+          "description": "Absolutt filsti til filen som skal skrives, for eksempel `/config/heating_backup.json`. Må ligge i konfigurasjonsmappen til Home Assistant eller i en mappe som står i `allowlist_external_dirs`."
+        }
+      }
+    },
+    "restore_data": {
+      "name": "Gjenopprett sikkerhetskopi",
+      "description": "Erstatter den lærte modellen og historikken med det som ligger i en sikkerhetskopi. **Det du har nå, overskrives.**",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal gjenopprettes. La stå tom for å bruke den første."
+        },
+        "file_path": {
+          "name": "Filsti",
+          "description": "Absolutt filsti til sikkerhetskopien. Må ligge i konfigurasjonsmappen til Home Assistant eller i en mappe som står i `allowlist_external_dirs`."
+        }
+      }
+    },
+    "reset_unit_learning_data": {
+      "name": "Nullstill læringen for én enhet",
+      "description": "Sletter det modellen har lært om én enhet, for eksempel etter etterisolering av et rom. Nylige målinger beholdes, så den kommer raskere i gang igjen.",
+      "fields": {
+        "entity_id": {
+          "name": "Energisensor",
+          "description": "Enheten som skal nullstilles."
+        }
+      }
+    },
+    "replace_sensor_source": {
+      "name": "Bytt ut sensor",
+      "description": "Flytter en enhet til en ny energisensor og tar med historikken og alt som er lært. Bruk den når du har byttet utstyr. Når du bare endrer navn på en sensor i Home Assistant, følger integrasjonen med selv.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal endres. La stå tom for alle instanser som bruker den gamle sensoren."
+        },
+        "old_entity_id": {
+          "name": "Gammel sensor",
+          "description": "Energisensoren enheten bruker nå."
+        },
+        "new_entity_id": {
+          "name": "Ny sensor",
+          "description": "Energisensoren som tar over. Den må finnes, og ingen annen enhet kan bruke den."
+        }
+      }
+    },
+    "compare_periods": {
+      "name": "Sammenlign perioder",
+      "description": "Sammenligner forbruk og vær i to perioder. Resultatet vises på sensoren *Period Comparison*. En positiv forskjell betyr at periode 1 er høyest.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal sammenlignes. La stå tom for å bruke den første."
+        },
+        "period_1_start": {
+          "name": "Periode 1 start",
+          "description": "Første dag i perioden du vil se på."
+        },
+        "period_1_end": {
+          "name": "Periode 1 slutt",
+          "description": "Siste dag i perioden du vil se på."
+        },
+        "period_2_start": {
+          "name": "Periode 2 start",
+          "description": "Første dag i perioden det sammenlignes med."
+        },
+        "period_2_end": {
+          "name": "Periode 2 slutt",
+          "description": "Siste dag i perioden det sammenlignes med."
+        }
+      }
+    },
+    "reset_solar_learning": {
+      "name": "Nullstill sollæringen",
+      "description": "Sletter det modellen har lært om sola, for én enhet eller alle. Det kan læres på nytt fra timeloggen med en gang. Resten av modellen beholdes.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal nullstilles. La stå tom for å bruke den første."
+        },
+        "unit_entity_id": {
+          "name": "Energisensor",
+          "description": "La stå tom for alle enheter."
+        },
+        "replay_from_history": {
+          "name": "Lær på nytt fra historikken",
+          "description": "Spiller av timeloggen på nytt etter nullstillingen. Nyttig når du har endret hvilke fasader som har solskjerming."
+        },
+        "days_back": {
+          "name": "Dager tilbake",
+          "description": "Spill av bare de siste dagene av timeloggen. La stå tom for hele, opptil 365 dager. Virker bare når sola læres på nytt fra historikken."
+        }
+      }
+    },
+    "batch_fit_solar": {
+      "name": "Tilpass solkoeffisienter (avansert)",
+      "description": "Regner ut hvor mye sola sparer hver enhet ut fra mange dager samtidig, for varme og kjøling hver for seg. Hjelper når timelæringen ikke kommer noen vei, typisk i rom som får sola når det er mildt og trengs lite varme. Resultatet blandes med det som alt er lært.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "unit_entity_id": {
+          "name": "Energisensor",
+          "description": "La stå tom for alle enheter."
+        },
+        "days_back": {
+          "name": "Dager tilbake",
+          "description": "Hvor mange av de siste dagene i timeloggen som brukes. Etter en oppgradering holder 14–30 dager timer fra de gamle reglene utenfor."
+        },
+        "dry_run": {
+          "name": "Bare forhåndsvis",
+          "description": "Viser hva som ville blitt endret, uten å lagre noe."
+        },
+        "seed_live_window": {
+          "name": "Start den løpende læringen på nytt med disse timene",
+          "description": "Bytter også ut timene den løpende sollæringen arbeider med, med dem som brukes her. Virker ikke i en forhåndsvisning."
+        }
+      },
+      "sections": {
+        "more_options": {
+          "name": "Flere valg"
+        }
+      }
+    },
+    "batch_fit_solar_4d": {
+      "name": "Tilpass 4D-solkoeffisienter (avansert)",
+      "description": "Det samme som *Tilpass solkoeffisienter*, for den valgfrie 4D-solmodellen som skiller mellom direkte og diffust sollys. Det påvirker prognosene bare når 4D-modellen er slått på.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "unit_entity_id": {
+          "name": "Energisensor",
+          "description": "La stå tom for alle enheter."
+        },
+        "days_back": {
+          "name": "Dager tilbake",
+          "description": "Hvor mange av de siste dagene i timeloggen som brukes. Etter en oppgradering holder 14–30 dager timer fra de gamle reglene utenfor."
+        },
+        "dry_run": {
+          "name": "Bare forhåndsvis",
+          "description": "Viser hva som ville blitt endret, uten å lagre noe."
+        }
+      }
+    },
+    "fit_solar_obstruction": {
+      "name": "Finn hva som skygger for sola (avansert)",
+      "description": "Leter etter solhøyder der terreng, naboer eller et takutstikk stenger for direkte sol, per enhet og fasade. Den kommer bare med forslag: godta et forslag med *Sett grense for solskygge*.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "unit_entity_id": {
+          "name": "Energisensor",
+          "description": "La stå tom for alle enheter."
+        },
+        "days_back": {
+          "name": "Dager tilbake",
+          "description": "La stå tom for å se på 30, 60 og 90 dager og bare foreslå det som holder i minst to av dem. Et tall ser på den perioden alene, uten denne kontrollen."
+        },
+        "include_cooling": {
+          "name": "Ta med kjøling",
+          "description": "Bruker også timer der enheten kjøler. Grenser for takutstikk trenger dem."
+        }
+      },
+      "sections": {
+        "more_options": {
+          "name": "Flere valg"
+        }
+      }
+    },
+    "apply_obstruction_gate": {
+      "name": "Sett grense for solskygge (avansert)",
+      "description": "Godtar ett forslag fra *Finn hva som skygger for sola*, eller fjerner en grense. Direkte sol utenfor grensen regnes da ikke med for den enheten og fasaden.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "unit_entity_id": {
+          "name": "Energisensor",
+          "description": "Enheten grensen gjelder for."
+        },
+        "facade": {
+          "name": "Fasade",
+          "description": "Retningen vinduene vender mot."
+        },
+        "side": {
+          "name": "Type grense",
+          "description": "Om noe stenger for den lave eller den høye sola."
+        },
+        "value": {
+          "name": "Solhøyde",
+          "description": "Grader over horisonten: 2–20 for lav sol, 20–60 for høy sol."
+        },
+        "clear": {
+          "name": "Fjern grensen",
+          "description": "Fjerner grensen i stedet for å sette en. Solhøyden brukes da ikke."
+        },
+        "dry_run": {
+          "name": "Bare forhåndsvis",
+          "description": "Viser hva som ville blitt endret, uten å lagre noe."
+        }
+      }
+    },
+    "apply_implied_coefficient": {
+      "name": "Bruk målt solkoeffisient (avansert)",
+      "description": "Lagrer solkoeffisienten som *Diagnostiser solmodellen* finner for én enhet. Ment for enheter den vanlige læringen ikke klarer, for eksempel en varmepumpe styrt av Heat Pump MPC-integrasjonen. Retninger der verdien varierer over tid, hoppes over.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "unit_entity_id": {
+          "name": "Energisensor",
+          "description": "Enheten den skal lagres for."
+        },
+        "mode": {
+          "name": "Modus",
+          "description": "Varme og kjøling har hver sin koeffisient."
+        },
+        "days_back": {
+          "name": "Dager tilbake",
+          "description": "Hvor mange av de siste dagene i timeloggen som brukes. Etter en oppgradering holder 14–30 dager timer fra de gamle reglene utenfor."
+        },
+        "dry_run": {
+          "name": "Bare forhåndsvis",
+          "description": "Viser hva som ville blitt endret, uten å lagre noe."
+        },
+        "force": {
+          "name": "Ta med ustabile retninger",
+          "description": "Lagrer alle retninger, også dem som varierer over tid. Bare når du har kontrollert verdiene selv."
+        },
+        "dimension": {
+          "name": "Solmodell",
+          "description": "Hvilken av de to solmodellene den lagres i."
+        }
+      },
+      "sections": {
+        "more_options": {
+          "name": "Flere valg"
+        }
+      }
+    },
+    "exit_cooldown": {
+      "name": "Avslutt pausen etter hjelpevarme",
+      "description": "Etter bruk av hjelpevarme, for eksempel en vedovn, venter læringen til huset har roet seg. Dette avslutter ventingen nå.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        }
+      }
+    },
+    "get_forecast": {
+      "name": "Hent prognose",
+      "description": "Returnerer forventet forbruk time for time, med vær, sol og andelen til hver enhet.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "days": {
+          "name": "Dager",
+          "description": "Hvor mange dager frem."
+        },
+        "isolate_sensor": {
+          "name": "Andelen til én enhet",
+          "description": "Returnerer bare det denne enheten må dekke: hele huset minus de andre enhetene. Ment for varmepumpestyringer."
+        },
+        "human_readable": {
+          "name": "Lett å lese",
+          "description": "Returnerer et kort sammendrag i stedet for alle dataene."
+        }
+      }
+    },
+    "calibrate_wind_thresholds": {
+      "name": "Kalibrer vindgrensene",
+      "description": "Foreslår hvilke vindstyrker som bør regnes som sterk og ekstrem vind for ditt hus, ut fra din egen historikk. Ingenting endres. Sett verdiene i konfigurasjonen til integrasjonen.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "days": {
+          "name": "Dager å analysere",
+          "description": "Hvor mange av de siste dagene som tas med."
+        }
+      }
+    },
+    "calibrate_balance_point": {
+      "name": "Kalibrer balansepunktet",
+      "description": "Foreslår utetemperaturen der huset ditt slutter å trenge varme, ut fra det siste året med døgnhistorikk. Den foreslår en endring bare når grunnlaget er tydelig, og viser hvorfor. Ingenting endres. Sett verdien i konfigurasjonen til integrasjonen.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        }
+      }
+    },
+    "classify_heat_sources": {
+      "name": "Finn varmekildetyper",
+      "description": "Finner ut fra historikken hva slags varmekilde hver enhet er, og lagrer resultatet. Dette kjører også av seg selv én gang i uken. En type du har satt selv, gjelder alltid, og en enhet uten tydelig grunnlag forblir ukjent.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        }
+      }
+    },
+    "set_heat_source_type": {
+      "name": "Sett varmekildetype",
+      "description": "Bestemmer hva slags varmekilde en enhet er, i stedet for typen som er funnet fra historikken. Det endrer samme innstilling som varmekildelistene i konfigurasjonen til integrasjonen.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "unit_entity_id": {
+          "name": "Energisensor",
+          "description": "Enheten typen skal settes for."
+        },
+        "heat_source_type": {
+          "name": "Varmekildetype",
+          "description": "Velg automatisk for å gå tilbake til typen som er funnet fra historikken."
+        }
+      }
+    },
+    "mark_invalid_period": {
+      "name": "Merk målerverdier som ugyldige",
+      "description": "Forteller integrasjonen at måleren til én enhet viste feil i en periode. Læring og kalibrering holder da enheten utenfor i den perioden, og hele huset også når enheten er 10 % eller mer av det. Målerverdiene og alle summer blir stående som de er, og merket kan fjernes igjen. Det som alt er lært, endres først når du trener på nytt fra historikken.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "unit_entity_id": {
+          "name": "Energisensor",
+          "description": "Sensoren som viste feil."
+        },
+        "start": {
+          "name": "Fra",
+          "description": "Når feilen begynte. Hele timen blir merket."
+        },
+        "end": {
+          "name": "Til",
+          "description": "Når verdiene ble riktige igjen. La stå tom hvis de fortsatt er feil: Enheten læres da ikke før du fjerner merket eller bytter sensor."
+        },
+        "note": {
+          "name": "Notat",
+          "description": "Til eget bruk, for eksempel hva som var feil."
+        }
+      }
+    },
+    "remove_invalid_period": {
+      "name": "Fjern merket for ugyldige målerverdier",
+      "description": "Lar læring og kalibrering bruke målerverdiene til en enhet igjen. Bruk den hvis du merket feil periode, eller når en måler som ble merket uten slutt, viser riktig igjen. Det som alt er lært, endres først når du trener på nytt fra historikken.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "unit_entity_id": {
+          "name": "Energisensor",
+          "description": "Sensoren merket står på."
+        },
+        "start": {
+          "name": "Fra",
+          "description": "Fjern merket fra dette tidspunktet. La stå tom for å fjerne det fra begynnelsen."
+        },
+        "end": {
+          "name": "Til",
+          "description": "Fjern merket fram til dette tidspunktet. La stå tom for å fjerne resten. Er begge tomme, fjernes alle merker på sensoren."
+        }
+      }
+    },
+    "calibrate_unit_thresholds": {
+      "name": "Kalibrer minsteforbruket til enhetene (avansert)",
+      "description": "Finner hvor lite hver enhet bruker når den er i gang, ut fra timer uten sol. Timer under det er for usikre til å lære sola av. Dette kjører av seg selv hver gang Home Assistant starter.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "days": {
+          "name": "Dager å analysere",
+          "description": "Hvor mange av de siste dagene som tas med."
+        }
+      }
+    },
+    "calibrate_inertia": {
+      "name": "Kalibrer termisk treghet",
+      "description": "Finner innstillingen for termisk treghet som best forklarer forbruket ditt (`recommended_tau`, i timer), og om huset også har et tregere minne, fra et halvt til flere døgn (`second_memory`). Ingenting endres. Sett verdien i konfigurasjonen til integrasjonen.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "days": {
+          "name": "Dager å analysere",
+          "description": "Hvor mange av de siste dagene som tas med. Det tregere minnet krever minst 63 dager fra den kalde årstiden. Timeloggen har 90 dager hvis du ikke har valgt mer."
+        },
+        "centered_energy_average": {
+          "name": "Jevn ut forbruket",
+          "description": "Bruker et gjennomsnitt av forbruket over tre timer, for å dempe avriming og andre korte svingninger."
+        },
+        "test_asymmetric": {
+          "name": "Test ulik treghet opp og ned",
+          "description": "Tester også et hus som reagerer tregere når det blir kaldere enn når det blir mildere."
+        },
+        "test_delta_t_scaling": {
+          "name": "Test treghet etter temperatur",
+          "description": "Finner også den beste verdien for hvert trinn på fem grader under balansepunktet."
+        },
+        "test_exponential_kernel": {
+          "name": "Test opptil 72 timer",
+          "description": "Tester også lengre verdier enn innstillingen tillater."
+        }
+      },
+      "sections": {
+        "more_options": {
+          "name": "Flere valg"
+        }
+      }
+    },
+    "diagnose_model": {
+      "name": "Diagnostiser modellen",
+      "description": "Ser etter problemer i den lærte modellen og timeloggen, for eksempel forbruk som synker når det blir kaldere, temperaturer med få timer eller timer i feil modus. Ingenting endres.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "days": {
+          "name": "Dager å analysere",
+          "description": "Hvor mange av de siste dagene som tas med."
+        }
+      }
+    },
+    "diagnose_solar": {
+      "name": "Diagnostiser solmodellen",
+      "description": "Sjekker hvor godt modellen tar hensyn til sola, per enhet og for hele huset. Ingenting endres med mindre du tar i bruk den anbefalte verdien.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "days": {
+          "name": "Dager å analysere",
+          "description": "Hvor mange av de siste dagene som tas med."
+        },
+        "apply_battery_decay": {
+          "name": "Bruk anbefalt avtakingstakt",
+          "description": "Lagrer den anbefalte verdien for hvor raskt huset mister lagret solvarme. Se på anbefalingen først. Finnes det ingen, lagres ingenting, og svaret sier hvorfor."
+        }
+      }
+    },
+    "set_experimental_tobit_live_learner": {
+      "name": "Slå den løpende sollæringen på eller av (avansert)",
+      "description": "Den løpende sollæringen (Tobit) lærer også av timer der sola dekker hele varmebehovet. Den er på som standard. Slått av går alle enheter tilbake til den enklere læringen, også etter en omstart.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "enabled": {
+          "name": "På",
+          "description": "På eller av."
+        },
+        "confirm": {
+          "name": "Bekreft",
+          "description": "Må krysses av når du slår den på."
+        }
+      }
+    },
+    "set_tobit_live_entities": {
+      "name": "Begrens den løpende sollæringen til noen enheter (avansert)",
+      "description": "Vanligvis avgjør integrasjonen for hver enhet om den løpende sollæringen (Tobit) kan brukes. Med en liste kan bare enhetene i den bruke den. En tom liste går tilbake til det vanlige.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "entities": {
+          "name": "Energisensorer",
+          "description": "Enhetene som kan bruke den. La listen være tom for alle."
+        }
+      }
+    },
+    "reset_tobit_live_state": {
+      "name": "Start den løpende sollæringen på nytt (avansert)",
+      "description": "Tømmer timene den løpende sollæringen (Tobit) arbeider med. Solkoeffisientene beholdes, og den enklere læringen tar over til den har nok nye timer.",
+      "fields": {
+        "entity_id": {
+          "name": "Instans",
+          "description": "En Heating Analytics-sensor fra instansen som skal brukes. La stå tom for å bruke den første."
+        },
+        "unit_entity_id": {
+          "name": "Energisensor",
+          "description": "La stå tom for alle enheter."
+        }
+      }
+    }
+  },
+  "selector": {
+    "export_type": {
+      "options": {
+        "daily": "Døgnhistorikk",
+        "hourly": "Timelogg"
+      }
+    },
+    "facade": {
+      "options": {
+        "s": "Sør",
+        "e": "Øst",
+        "w": "Vest"
+      }
+    },
+    "side": {
+      "options": {
+        "low": "Lav sol (terreng, naboer)",
+        "high": "Høy sol (takutstikk)"
+      }
+    },
+    "mode": {
+      "options": {
+        "heating": "Varme",
+        "cooling": "Kjøling"
+      }
+    },
+    "dimension": {
+      "options": {
+        "3d": "3D",
+        "4d": "4D",
+        "both": "Begge"
+      }
+    },
+    "heat_source_type": {
+      "options": {
+        "auto": "Automatisk",
+        "direct_electric": "Direkte elektrisk",
+        "ground_source": "Bergvarmepumpe",
+        "air_to_water": "Luft-til-vann-varmepumpe",
+        "air_to_air": "Luft-til-luft-varmepumpe"
+      }
+    },
+    "hourly_log_retention": {
+      "options": {
+        "90": "90 dager",
+        "180": "180 dager",
+        "365": "365 dager",
+        "archive": "Arkiv"
       }
     }
   }

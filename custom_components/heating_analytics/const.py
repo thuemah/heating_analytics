@@ -5,7 +5,6 @@ DOMAIN = "heating_analytics"
 # Default Configuration Values
 DEFAULT_NAME = "Heating Analytics"
 DEFAULT_WIND_GUST_FACTOR = 0.6
-DEFAULT_LEARNING_RATE = 0.01
 DEFAULT_DAILY_LEARNING_RATE = 0.005
 DEFAULT_BALANCE_POINT = 17.0
 DEFAULT_WIND_THRESHOLD = 8
@@ -33,9 +32,6 @@ DEFAULT_SOLAR_MODERATE_KWH = 0.5     # Daily kWh delta
 
 # Thermal Inertia Configuration (User Selectable)
 CONF_THERMAL_INERTIA = "thermal_inertia"
-THERMAL_INERTIA_FAST = "fast"
-THERMAL_INERTIA_NORMAL = "normal"
-THERMAL_INERTIA_SLOW = "slow"
 
 DEFAULT_THERMAL_INERTIA_HOURS = 4
 
@@ -49,8 +45,6 @@ ENERGY_GUARD_THRESHOLD = 0.01  # 10 Wh - Consistent guard against division by ze
 # majority: the label decides whether one regime's sign conventions may be
 # applied to the whole building, and at a 60/40 split they may not.
 THERMAL_REGIME_DOMINANCE_SHARE = 0.8
-DEFAULT_SOLAR_LEARNING_RATE = 0.01
-DEFAULT_AUX_LEARNING_RATE = 0.01
 
 # Default solar coefficients — starting point for per-unit EMA learning.
 # Suitable for mixed installations (heat pumps + direct electric).
@@ -101,33 +95,39 @@ DEFAULT_BATTERY_THERMAL_FEEDBACK_K = 0.0
 # dispersion, so it does not need per-install validation to mean
 # something.
 #
-# THIS IS A SCREEN, NOT A CALIBRATED p-VALUE.  An earlier revision of
-# this constant described 2.0 as "the conventional ~95 % two-sided bar".
-# That claim was wrong as implemented and has been removed.  The
-# candidate under test is the ARGMIN over the whole sweep grid, then
-# tested on the very residuals that selected it — textbook post-selection
-# inference.  Measured against a pure-noise null (200 trials, n=180,
-# 110 candidates, zero true effect) the unadjusted t >= 2.0 bar fired on
-# 56 % of trials.  Two adjustments in ``paired_loss_improvement`` bring
-# that down; neither makes the number a p-value:
+# THIS IS A SCREEN, NOT A CALIBRATED p-VALUE.  The candidate under test
+# is the ARGMIN over the sweep grid, tested on the very residuals that
+# selected it.  How much that flatters the winner depends on how different
+# the candidates are from one another, so it is measured, not assumed:
 #
-#   1. Selection penalty.  The threshold is raised by sqrt(2 ln m) for m
-#      candidates considered — the leading term in the expected maximum
-#      of m standard normals, which is what an argmin-then-test procedure
-#      is actually up against.  At m = 110 that is ~3.07, so the
-#      effective bar is ~5.07 rather than 2.0.  Deliberately
-#      conservative: a missed real improvement costs the value of a
-#      calibration nobody asked for, a false one costs the credibility
-#      of every verdict the service emits.
-#   2. Serial-correlation inflation.  The post-sunset residuals are
-#      POST_SUNSET_REPLAY_HOURS consecutive hours per day driven by a
-#      recursive EMA, so d_h is autocorrelated while var/n assumes
-#      independence.  SE is inflated by sqrt((1+r1)/(1-r1)) on the lag-1
-#      autocorrelation r1 when positive — the standard first-order
-#      correction.
+#   * Decay sweep: no selection penalty.  The ten decay candidates are
+#     near-copies of each other (one EMA over the same sun), so choosing
+#     among them is close to choosing among one.  Simulated with the real
+#     grid, replay window and this statistic (AR(1) residuals, rho 0.6,
+#     sigma 0.30 kWh, 800 noise-only and 400 real-effect logs per case):
 #
-# Read the pair as "this margin survived a deliberately harsh screen",
-# not as "p < 0.05".
+#                                             t >= 2.0    t >= 4.15
+#       live decay already right               0-2.6 %      0-0.1 %
+#       real 10 % RMSE improvement, 30 days   39-42 %     under 1 %
+#       real 10 % RMSE improvement, 60 days   79-82 %       1-4 %
+#       real 20 % RMSE improvement, 30 days   87-90 %       3-6 %
+#
+#     4.15 is 2.0 + sqrt(2 ln 10), the penalty for ten INDEPENDENT
+#     candidates, used until 1.3.17.  It removed about two false
+#     recommendations in a hundred and nearly every true one.
+#   * Feedback-k sweep (research only, never advice): keeps the
+#     sqrt(2 ln m) penalty through ``n_candidates_considered``.
+#
+# What no bar on t catches: a systematic error that follows the sun, such
+# as a wrong solar coefficient.  It looks like a decay error and is as
+# significant as one.  The morning/evening agreement check and the user,
+# who applies the value, are the guards there.
+#
+# Serial-correlation inflation applies to both sweeps.  The post-sunset
+# residuals are POST_SUNSET_REPLAY_HOURS consecutive hours per day driven
+# by a recursive EMA, so d_h is autocorrelated while var/n assumes
+# independence.  SE is inflated by sqrt((1+r1)/(1-r1)) on the lag-1
+# autocorrelation r1 when positive, the standard first-order correction.
 BATTERY_RECOMMENDATION_MIN_T = 2.0
 # Floor on paired hours before the screen may pass at all.  The bare
 # n >= 2 guard is mathematically sufficient to compute a t statistic and
@@ -180,7 +180,7 @@ BATTERY_RESIDUAL_BIAS_RELATIVE = 0.10
 # because renaming it buys nothing and costs a config-entry migration.
 # Readiness (input support AND 4D having actually learned) is
 # ``coordinator.evaluate_4d_readiness`` / ``diagnose_solar``'s
-# ``four_d_readiness``.  See ``CLAUDE.md > Solar Model > 4D shadow
+# ``four_d_readiness``.  See ``.claude/rules/solar-model.md > 4D shadow
 # learner > Promotion`` for the gate.
 CONF_EXPERIMENTAL_4D_PRIMARY = "experimental_4d_primary"
 DEFAULT_EXPERIMENTAL_4D_PRIMARY = False
@@ -218,7 +218,6 @@ CONF_WIND_UNIT = "wind_unit"
 CONF_ENABLE_LIFETIME_TRACKING = "enable_lifetime_tracking"
 CONF_SOLAR_ENABLED = "solar_enabled"
 CONF_SOLAR_AZIMUTH = "solar_azimuth"
-CONF_SOLAR_CORRECTION = "solar_correction"
 # Per-direction screen presence flags (#826).  True = facade has external
 # motorised screens that respond to the global solar_correction slider; the
 # direction's transmittance falls to SCREEN_DIRECT_TRANSMITTANCE when fully
@@ -336,6 +335,15 @@ SNR_WEIGHT_K = 3.0      # Slope: w = max(FLOOR, 1 − K × solar_factor)
 # are skipped (global_net = 0); raise to e.g. 0.010 (≈ 10 W) to also skip
 # near-saturated hours where the learning signal is similarly unreliable.
 GLOBAL_BASE_SATURATION_SKIP_KWH = 0.0
+
+# Global learning (base and aux) pauses for an hour when the units that did
+# not report make up at least this share of the house's expected base that
+# hour (``helpers.global_learning_paused``).  Their energy is missing from the
+# total, so the bucket would learn a total that is low by this share.  Below
+# it the bias stays under 10 % even if the sensor never returns, inside the
+# 15 % ``diagnose_model`` accepts for a healthy bucket, and a small dead
+# sensor does not stop the house from learning.
+GLOBAL_LEARNING_MISSING_SHARE = 0.10
 
 # Inequality learning for solar shutdown hours.
 # Hours flagged as shutdown (by detect_solar_shutdown_entities) feed a
@@ -513,6 +521,12 @@ DEVIATION_MIN_KWH = 0.2
 DEVIATION_TOLERANCE_NEW = 0.75      # High tolerance for new data (0 obs)
 DEVIATION_TOLERANCE_MATURE = 0.30   # Standard tolerance at maturity
 DEVIATION_MATURITY_COUNT = 20.0     # Observations for full maturity
+# The unusual flag is raised once the score has stayed above its threshold for
+# this long, and cleared when it falls below this share of it.  The score is
+# recomputed every minute and wanders across a bare threshold: a simulated
+# winter unit using 33 % too much flipped 7.9 times a day, 1.3 with these.
+DEVIATION_FLAG_RAISE_MINUTES = 30
+DEVIATION_FLAG_CLEAR_RATIO = 0.80
 
 # Forecast Defaults (Safeguards for missing history)
 DEFAULT_UNCERTAINTY_P50 = 1.0
@@ -719,7 +733,6 @@ ATTR_FORECAST_DETAILS = "forecast_details"
 KEY_FORECAST_ACCURACY_INTERNAL = "forecast_accuracy_internal"
 
 ATTR_SOLAR_POTENTIAL = "solar_potential_kw"
-ATTR_SOLAR_GAIN_NOW = "solar_gain_now_kw"
 ATTR_RECOMMENDATION_STATE = "recommendation_state"
 
 # Recommendation States
@@ -730,13 +743,11 @@ RECOMMENDATION_MITIGATE_SOLAR = "mitigate_solar"
 # Sensor Names (Suffixes)
 SENSOR_EFFICIENCY = "Efficiency"
 SENSOR_WEATHER_PLAN_TODAY = "Weather Plan Today"
-SENSOR_DEVIATION = "Deviation"
 SENSOR_EFFECTIVE_WIND = "Effective Wind"
 SENSOR_CORRELATION_DATA = "Correlation Data"
 SENSOR_LAST_HOUR_ACTUAL = "Last Hour Actual"
 SENSOR_LAST_HOUR_EXPECTED = "Last Hour Expected"
 SENSOR_LAST_HOUR_DEVIATION = "Last Hour Deviation"
-SENSOR_POTENTIAL_SAVINGS = "Potential Savings"
 SENSOR_ENERGY_TODAY = "Energy Consumption Today"
 SENSOR_ENERGY_BASELINE_TODAY = "Energy Baseline Today"
 SENSOR_ENERGY_ESTIMATE_TODAY = "Energy Estimate Today"
@@ -840,6 +851,8 @@ MODE_GUEST_HEATING = "guest_heating"
 MODE_GUEST_COOLING = "guest_cooling"
 MODE_DHW = "dhw"
 
+GUEST_MODES = frozenset({MODE_GUEST_HEATING, MODE_GUEST_COOLING})
+
 # Modes excluded from global model learning (Track B/C).
 # Cooling participates in the global model since #801 introduced
 # saturation-aware solar normalization that correctly handles mixed
@@ -847,9 +860,13 @@ MODE_DHW = "dhw"
 MODES_EXCLUDED_FROM_GLOBAL_LEARNING = frozenset({
     MODE_OFF,
     MODE_DHW,
-    MODE_GUEST_HEATING,
-    MODE_GUEST_COOLING,
-})
+}) | GUEST_MODES
+
+# How much of a unit the global model contains (helpers.guest_model_weight) is
+# measured on the hours within this many degrees of the hour in question, or
+# on every logged hour when fewer than this many of them are that close.
+GUEST_WEIGHT_TEMP_BAND = 2
+GUEST_WEIGHT_MIN_HOURS = 24
 
 # Canonical wind-bucket key for per-unit cooling-mode samples.  All
 # cooling-mode per-unit learning writes land here regardless of actual
@@ -863,6 +880,20 @@ COOLING_WIND_BUCKET = "cooling"
 CONF_HOURLY_LOG_RETENTION_DAYS = "hourly_log_retention_days"
 DEFAULT_HOURLY_LOG_RETENTION_DAYS = 90
 HOURLY_LOG_RETENTION_OPTIONS = [90, 180, 365]
+# The Archive choice (#1167, hourly_archive.py).  A flag of its own beside
+# the number of days, which an older version still reads after a downgrade:
+# it must be a number, and not below the 121 days the live log can hold, or
+# that version deletes hours that are not archived yet.  The key is absent
+# until Archive has been chosen once; from then on there may be files.
+CONF_HOURLY_LOG_ARCHIVE = "hourly_log_archive"
+ARCHIVE_RETENTION_DAYS_FALLBACK = 180
+# A month is moved to the archive once all of it is older than this.
+ARCHIVE_LIVE_DAYS = 90
+# How far back services read when not asked for more: what the longest
+# retention without an archive (365 days) holds.
+ARCHIVE_DEFAULT_READ_DAYS = 365
+# And at most, whatever is asked for: a year is about 40 MB in memory.
+ARCHIVE_MAX_READ_DAYS = 730
 
 # --- Heat-source type per unit (heat_source.py) ---
 # Classes named after what the data can show.  Inferred: a unit that both
@@ -1035,6 +1066,37 @@ REPAIR_DNI_DHI_OUTAGE_MIN_HOURS = 24
 # the registry persists, and re-registering the same ID is idempotent.
 REPAIR_ISSUE_DNI_DHI_OUTAGE = "dni_dhi_outage_4d_active"
 
+# Repair issue for an energy sensor that has gone away.  Consecutive logged
+# hours without a report before it is raised.  An entity Home Assistant does
+# not know at all does not come back by itself; an unavailable one often does
+# (a panel that is offline every night), so it gets a full day.
+REPAIR_SENSOR_MISSING_HOURS = 2
+REPAIR_SENSOR_UNAVAILABLE_HOURS = 24
+REPAIR_ISSUE_SENSOR_LOST = "energy_sensor_lost"
+
+# Repair issue for a unit set to Off that keeps using electricity.  A day
+# counts when its hours of at least HOUR_KWH add up to DAY_KWH: standby of
+# 10-20 W is 0.24-0.48 kWh a day, so a daily limit alone would flag it.
+# Raised after DAYS such days in a row.  Only days with at least MIN_HOURS
+# logged hours, all of them in Off, are evidence either way.
+REPAIR_OFF_UNIT_HOUR_KWH = 0.05
+REPAIR_OFF_UNIT_DAY_KWH = 0.2
+REPAIR_OFF_UNIT_DAYS = 3
+REPAIR_OFF_UNIT_MIN_HOURS = 22
+REPAIR_ISSUE_OFF_UNIT = "off_unit_in_use"
+
+# Notice for a wrong-readings mark without an end, this long after it was made.
+# A repair takes days; the unit is not learned for as long as the mark is open.
+REPAIR_OPEN_MARK_DAYS = 14
+REPAIR_ISSUE_OPEN_MARK = "invalid_mark_open"
+
+# Hourly archive.  Writing is tried again at every full hour: a notice comes
+# when a later attempt than the first failed too, not after two failures
+# within the same minutes (an import followed by the hour's own attempt).
+REPAIR_ARCHIVE_WRITE_SECONDS = 50 * 60
+REPAIR_ISSUE_ARCHIVE_WRITE = "archive_write_failed"
+REPAIR_ISSUE_ARCHIVE_UNREADABLE = "archive_unreadable"
+
 # --- calibrate_balance_point (#1045) --------------------------------------
 # Change-point fit of daily heating energy against degree-hours on the
 # model's own temperature axis (inertia temperature reconstructed from
@@ -1165,3 +1227,32 @@ BP_CALIBRATION_PROPORTIONAL_GAP_WARN_C = 1.0
 # breakdown, so the split would read as zero heating on a day with real
 # consumption.
 DAILY_UNIT_ATTRIBUTION_MIN_SHARE = 0.9
+
+# --- calibrate_inertia: is there a second, slower thermal memory? ---
+# Measurement only (inertia_memory.py).  Limits checked by simulating houses
+# on the hourly weather of one real installation, with noise as large as its
+# own.  Without a slow memory (also with night setback, a curved heat-pump
+# response, drifting consumption or a poor outdoor sensor) one was reported
+# in 2 % of 90-day and 1 % of 11-month logs.  A slow part of 30 % was found
+# in about 4 of 10 and 8 of 10; one of 15 % in 1 of 10 and 3 of 10.
+# 12-20 h are there for a heavy outer wall (insulated timber logs: about
+# 15 h).  Adding them, checked on the real winter hours with their own
+# residuals shuffled in whole weeks: false reports went from 0 to 1 %, and a
+# 30 % part at 16 h was found in 55 % of the draws instead of 46 %, at its
+# right share instead of 21 %.  One at 48 h is read as before.
+INERTIA_MEMORY_FAST_TAUS = (1, 2, 3, 4, 6, 8, 12)
+INERTIA_MEMORY_SLOW_TAUS = (12, 16, 20, 24, 36, 48, 72, 96)
+INERTIA_MEMORY_REFERENCE_TAU = 3
+INERTIA_MEMORY_BLOCK_DAYS = 28
+INERTIA_MEMORY_FOLDS = 5
+# Share of the last week's hours that must be logged.
+INERTIA_MEMORY_MIN_COVERAGE = 0.9
+INERTIA_MEMORY_MIN_HOURS = 400
+INERTIA_MEMORY_MIN_WEEKS = 8
+# Usable days a week needs to count as one of them.
+INERTIA_MEMORY_MIN_WEEK_DAYS = 4
+INERTIA_MEMORY_MIN_DAY_HOURS = 6
+# A second memory is reported when it is this certain, holds at least this
+# share of the temperature response, and predicts held-out weeks better.
+INERTIA_MEMORY_MIN_T = 3.0
+INERTIA_MEMORY_MIN_SHARE = 0.15

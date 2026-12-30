@@ -290,6 +290,7 @@ def test_reset_forecast_history_clears_week_plans(mock_coordinator):
 @pytest.fixture
 def _persist_hass():
     hass = MagicMock()
+    hass.async_add_executor_job = AsyncMock(return_value=[])
     hass.config.units.is_metric = True
     return hass
 

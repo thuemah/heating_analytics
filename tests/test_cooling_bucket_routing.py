@@ -24,6 +24,7 @@ import pytest
 from custom_components.heating_analytics.const import (
     COOLING_WIND_BUCKET,
     MODE_COOLING,
+    MODE_GUEST_COOLING,
     MODE_HEATING,
 )
 from custom_components.heating_analytics.learning import LearningManager
@@ -951,3 +952,46 @@ class TestObservationCountModeHistory:
         # Pre-fix: would have read "normal" (0) on both → obs_count_sum=0.
         assert hours == 2
         assert obs_count_sum == 6  # 3 per entry × 2 entries
+
+
+class TestGuestCoolingReadsTheCoolingBucket:
+    """Guest cooling is expected to use what the unit uses when it cools.
+
+    The unit learns nothing as a guest, but its expected energy decides how
+    much of the house's expected energy is held out with it.
+    """
+
+    AC, CABLE = "sensor.heater", "sensor.cable"
+
+    @pytest.fixture
+    def coord(self, hass):
+        from tests.test_units_reporting_log import _coordinator
+
+        coord = _coordinator(hass)
+        coord._correlation_data["25"] = {"normal": 1.0}
+        coord._correlation_data_per_unit[self.AC] = {
+            "25": {"normal": 0.1, COOLING_WIND_BUCKET: 0.8},
+        }
+        coord._correlation_data_per_unit[self.CABLE] = {"25": {"normal": 0.2}}
+        coord._observation_counts[self.AC] = {"25": {"normal": 3, COOLING_WIND_BUCKET: 40}}
+        return coord
+
+    @pytest.mark.parametrize("path", ["calculate_total_power", "calculate_total_power_4d"])
+    def test_prediction(self, coord, path):
+        def predict(mode):
+            return getattr(coord.statistics, path)(
+                temp=25.0, effective_wind=1.0, solar_impact=0.0, is_aux_active=False,
+                unit_modes={self.AC: mode, self.CABLE: MODE_HEATING}, detailed=True,
+            )
+
+        guest, cooling = predict(MODE_GUEST_COOLING), predict(MODE_COOLING)
+        assert guest["unit_breakdown"][self.AC]["base_kwh"] == 0.8
+        assert guest["total_kwh"] == cooling["total_kwh"]
+        assert {e: u["net_kwh"] for e, u in guest["unit_breakdown"].items()} == {
+            e: u["net_kwh"] for e, u in cooling["unit_breakdown"].items()
+        }
+
+    def test_unit_base_and_observation_count(self, coord):
+        coord._unit_modes[self.AC] = MODE_GUEST_COOLING
+        assert coord._get_predicted_kwh_per_unit(self.AC, "25", "normal", 25.0) == 0.8
+        assert coord._get_unit_observation_count(self.AC, "25", "normal") == 40

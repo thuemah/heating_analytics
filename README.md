@@ -229,8 +229,13 @@ Hosting a party? The **Guest Mode** ensures temporary occupancy spikes don't cor
 - **Action:** Set a heating unit to `Guest Heating` or `Guest Cooling` mode.
 - **Effect:**
     - The unit is **excluded** from the learning algorithm.
-    - Its consumption is tracked separately as "Guest Impact".
-    - The "Expected Energy" model assumes 0 for this unit, correctly flagging the extra usage as a deviation (Impact).
+    - Its consumption is tracked separately as "Guest Impact" and is **not counted as a deviation**: *Deviation Today* and *Last Hour Deviation* describe the house without its guest units. All totals (Energy Today, the forecasts, the history) still include it.
+    - If the unit normally heats the house, its part of the expected consumption is left out of the deviation too. How much that is depends on how often the unit is in use at similar temperatures when there are no guests: nothing for a heater that is otherwise *Off*, all of it for a heat pump that runs every day.
+- **Where to see it** (attributes of *Deviation Today*):
+    - `accumulated_guest_impact_kwh`: what the guest units have used today. `accumulated_guest_expected_kwh`: the expected consumption left out with them. `deviation_current_kwh` is (`current_usage_kwh` − guest impact) − (`model_expected_sofar_kwh` − guest expected).
+    - `contributors` → `guest_units`: the three units that have used most in guest mode today. `energy_kwh` is what each one used, and `deviation_kwh` is that minus what the unit's own model expected. A unit that has left guest mode stays in the list for the rest of the day.
+    - `deviation_summary` mentions guest use above 0.5 kWh.
+- An hour counts as guest use when the unit is in guest mode at the end of it.
 
 ### Auxiliary Heating Tracking
 
@@ -355,12 +360,12 @@ The system stores **Hourly Data Vectors** (Temp, Wind, Actual Load) for every da
 | Weather Plan Today | kWh | Full-day weather-based energy plan (frozen at midnight) |
 | Energy Estimate Today | kWh | Best estimate: actuals so far + forecast remainder. Includes confidence level |
 | Forecast Details | — | Diagnostic: which forecast source is performing better |
-| Deviation Today | % | Actual vs expected deviation with contributor breakdown, and today's heating / cooling split (`accumulated_heating_kwh`, `accumulated_cooling_kwh`) |
+| Deviation Today | % | Actual vs expected deviation without guest units, with contributor breakdown (`contributors`: units above and below expected, guest units, and units set to Off that have used energy anyway), and today's heating / cooling split (`accumulated_heating_kwh`, `accumulated_cooling_kwh`) |
 | Effective Wind | m/s | Current effective wind with gust factor applied |
 | Correlation Data | — | Diagnostic: temperature-vs-energy curves for graphing |
 | Last Hour Actual | kWh | Diagnostic: last completed hour's actual consumption |
 | Last Hour Expected | kWh | Diagnostic: last completed hour's model prediction |
-| Last Hour Deviation | kWh | Diagnostic: last hour deviation with model update details |
+| Last Hour Deviation | kWh | Diagnostic: last hour deviation (without guest units) with model update details |
 | AUX Savings Today | kWh | Estimated energy saved by auxiliary heat (e.g. wood stove) |
 | Model Comparison Day/Week/Month | kWh | Current vs same period last year (3 sensors) |
 | Week Ahead Forecast | kWh | 7-day energy forecast with daily breakdown, and a range from how far past 7-day plans missed once enough weeks have been scored |
@@ -384,6 +389,20 @@ The system stores **Hourly Data Vectors** (Temp, Wind, Actual Load) for every da
 | Learning Enabled | Switch | On | Master on/off for model learning |
 | Auxiliary Heating Active | Switch | Off | Signals unmetered heat source is active |
 | {Unit} Mode | Select | Heating | Per-unit mode (`heating`, `cooling`, `off`, `dhw`, `guest_heating`, `guest_cooling`). Created for each energy sensor. Shows the unit's heat-source type as attributes. |
+
+### Alerts on unusual consumption
+
+*Deviation Today* has two attributes made for automations: `unusual_above` and `unusual_below` list the units that have used clearly more or less than expected so far today. A unit is listed once its deviation has stayed above the limit for 30 minutes, and leaves the list when the deviation is clearly below it again, so an alert does not repeat every time the number wobbles. Units in guest mode or turned off are not listed, nor are units affected by auxiliary heat while they cool down after it.
+
+```yaml
+triggers:
+  - trigger: template
+    value_template: >
+      {{ state_attr('sensor.heating_analytics_deviation_today', 'unusual_above')
+         | default([], true) | count > 0 }}
+```
+
+Replace the entity id with your own. In summer it is common to use less than expected, so you may want to act on `unusual_below` only in the heating season. For a limit of your own, `contributors` shows each unit's `sensitivity_score`.
 
 ---
 
@@ -430,7 +449,7 @@ Rather than a single monolithic dashboard, the [`tools/`](https://github.com/thu
 | **Wind Threshold** | 8.0 m/s | Threshold for 'High Wind' conditions. Too low pushes many hours into the high_wind bucket with insufficient samples. |
 | **Extreme Wind Threshold** | 10.8 m/s | Threshold for 'Extreme Wind' conditions. |
 | **Thermal Inertia** | 4 hours | Time constant of the effective temperature (1–24 h slider). Low for lightweight structures, high for heavy concrete/stone. See [Thermal Inertia](#thermal-inertia) below. |
-| **Hourly Log Retention** | 90 days | How long the detailed hourly log is kept (90 / 180 / 365 days). Retraining and most diagnostics work from this log. |
+| **Hourly Log Retention** | 90 days | How long the detailed hourly log is kept: 90, 180 or 365 days, or *Archive*, which keeps every hour. Retraining and most diagnostics work from this log. See [Hourly log and archive](#hourly-log-and-archive). |
 | **External Screens** | South, east and west | Which facades have external screens that the Solar Correction slider moves. |
 
 ### Thermal Mass Correction
@@ -610,16 +629,18 @@ For a detailed description of the learning algorithm, EMA update logic, Purity G
 
 ## Services & Automation
 
-The integration provides several services for managing learning data, backups, and system state.
+The integration provides several services for managing learning data, backups, and system state. In Home Assistant they are listed with a name and description in English or Norwegian, after your profile's language. Those marked *(advanced)* are for special cases, and most homes never need them.
 
 ### Replace Sensor Source
 
 **Service:** `heating_analytics.replace_sensor_source`
 
 > [!IMPORTANT]
-> This is the **only supported method** for replacing or renaming a heating energy sensor. Removing the old sensor and adding the new one via Reconfigure will permanently delete all learned history for that unit. Always use this service instead.
+> Never replace a sensor by removing the old one and adding the new one via Reconfigure. That permanently deletes all learned history for the unit. Use this service, or the repair notice described under [Troubleshooting](#troubleshooting), instead.
 
-Use this when a sensor entity ID changes — for example, after a hardware replacement, a meter firmware update that renames the entity, or a manual entity ID change in Home Assistant.
+Use this when a unit gets a new sensor — for example, after a hardware replacement, or a firmware update that creates a new entity.
+
+You do not need it when you change the entity ID of a sensor in Home Assistant: the integration follows the new ID by itself while it is running, and the meter reading carries over.
 
 **Parameters:**
 - `old_entity_id`: The entity ID currently configured in the integration (must exist in the integration's sensor list)
@@ -635,6 +656,7 @@ Use this when a sensor entity ID changes — for example, after a hardware repla
 - Daily and lifetime individual statistics
 - Full hourly log history, and the unit's share of the daily history
 - The unit's heat-source type, whether worked out or set by you
+- The unit's own *Daily*, *Lifetime* and *Mode* entities, which keep their entity IDs, their history and any names you have given them
 
 **What gets reset:**
 - The energy baseline for the replaced sensor. The new sensor will establish its own baseline on the next update cycle, preventing consumption spikes caused by differing cumulative totals between the old and new meter.
@@ -647,6 +669,38 @@ data:
   old_entity_id: sensor.heat_pump_energy_old
   new_entity_id: sensor.heat_pump_energy_new
 ```
+
+---
+
+### Mark Wrong Meter Readings
+
+**Services:** `heating_analytics.mark_invalid_period` and `heating_analytics.remove_invalid_period`
+
+Use these when a meter showed wrong values for a while: a clamp that came loose, a wrong scaling factor, a failing meter. A sensor that is only silent needs no mark; that is handled automatically.
+
+**Parameters for `mark_invalid_period`:**
+- `unit_entity_id`: The energy sensor that showed wrong values
+- `start`: When the wrong values began. The whole hour is marked
+- `end` (optional): When the values were right again. Without it, the mark lasts until you remove it or replace the sensor with `replace_sensor_source`. After 14 days a repair notice reminds you that it is still open
+- `note` (optional): For your own use
+
+**What a mark does:**
+- Learning, retraining, solar fits and calibrations leave the unit out for the marked hours.
+- When the unit is 10 % or more of the house, the model for the whole house leaves those hours out too, because the house total is then wrong as well. The other units still learn from them.
+- The readings, totals, deviations and history stay as they were metered. A period comparison says when it contains marked days.
+
+**What it does not do:** what the model has already learned stays until you run `retrain_from_history`. Run it with `dry_run: true` first to see what would change. An ordinary retrain is usually enough; you do not need `reset_first`.
+
+```yaml
+action: heating_analytics.mark_invalid_period
+data:
+  unit_entity_id: sensor.heat_pump_energy
+  start: "2026-10-01 00:00:00"
+  end: "2026-11-29 00:00:00"
+  note: Loose clamp
+```
+
+`remove_invalid_period` takes the same sensor, and optionally a `start` and an `end`. Without them it removes all marks on the sensor. With only a `start` it ends a mark there, for example when a meter has been repaired. Both services answer with the marks you have and how many hours they cover.
 
 ---
 
@@ -665,7 +719,7 @@ The file must be inside the Home Assistant config directory, or in a directory l
 - Complete learning model (all correlation data)
 - Per-unit learning models
 - Learning buffers (warm-start data)
-- Daily history and hourly logs
+- Daily history and hourly logs, including the archived hours if you use *Archive*
 - Configuration settings
 - Observation counts
 
@@ -683,7 +737,7 @@ Restore complete system state from a backup JSON file.
 **Parameters:**
 - `file_path`: Absolute path to backup JSON file (e.g., `/config/heating_backup.json`)
 
-**Warning:** This overwrites ALL current data including learning models and history!
+**Warning:** This overwrites ALL current data including learning models and history! In the hourly archive, the hours in the backup go back to what they were, and hours imported from a CSV file after the backup are gone, so a restore undoes a wrong import. Hours the integration has logged itself since then stay in the archive.
 
 **Example:**
 ```yaml
@@ -770,8 +824,8 @@ data:
 
 **Parameters:**
 - `entity_id` (optional): Target instance
-- `days_back` (optional, 1–730): Limit to most recent N days. Empty = all available
-- `reset_first` (default false): Clear all learned data before retraining. The rebuild then comes from the hourly log alone, which is kept for the configured retention period. Temperatures the log does not cover, often the coldest winter days, lose their learned values and cannot be rebuilt.
+- `days_back` (optional, 1–730): Limit to most recent N days. Empty = all of the log, up to 365 days
+- `reset_first` (default false): Clear all learned data before retraining. The rebuild then comes from the hourly log alone, which is kept for the configured retention period (with *Archive*, the last 365 days, or more if `days_back` asks for it). Temperatures the log does not cover, often the coldest winter days, lose their learned values and cannot be rebuilt.
 - `dry_run` (default false): Run the same retrain on a copy of the model and write nothing. The response lists the temperature buckets that would be added, removed and changed (overall, per 5 °C band and per unit), the solar and auxiliary coefficients before and after, and the predictions of the current and the retrained model over the last 30 days, per day and per temperature band. Those are set against the consumption the model learns from; energy used in guest, off and hot-water mode is shown separately, because the model does not predict it. Use it before any retrain, with or without `reset_first`.
 - `experimental_cop_smear` (default false): For daily learning (Track B) with `heatpump_mpc` COP parameters available, spread each day over its hours weighted by the heat pump's per-hour efficiency instead of evenly. No effect on hourly learning or Track C.
 
@@ -786,7 +840,7 @@ data:
 | `reset_forecast_accuracy` | Clears forecast accuracy tracking history. Preserves energy logs. |
 | `reset_solar_learning` | Resets solar coefficients for one unit (`unit_entity_id`) or all units in an instance. With `replay_from_history`, refits them from the hourly log straight away. |
 | `exit_cooldown` | Force-exits the auxiliary cooldown period, resuming normal learning immediately. |
-| `compare_periods` | Compares two historical periods. Returns delta analysis as a response. |
+| `compare_periods` | Compares two historical periods. The result is shown on the *Period Comparison* sensor. |
 
 ---
 
@@ -880,6 +934,26 @@ action: heating_analytics.calibrate_inertia
 ```
 
 **Returns:** Recommended tau (set the Thermal Inertia slider to it), the fit for each tau value, and a Gaussian sweep for reference. `live_axis_comparison` shows how well the effective temperature learning used up to 1.3.15 and the current one explain your consumption, per outdoor-temperature band.
+
+**`second_memory`: does your house remember the last few days?** The Thermal Inertia setting describes one memory, usually of a few hours. Some houses also have a slower one, so that a mild day after a cold spell takes more heat than the outdoor temperature suggests. This block tells you whether yours does. It changes nothing in the model.
+
+| `verdict` | Meaning |
+|---|---|
+| `two_memories` | A slower memory is clearly there. |
+| `one_memory` | If there is one, it holds less than 15 % of the response to the outdoor temperature. |
+| `unclear` | The data cannot tell. Try again with more cold weather in the log. |
+| `too_little_data` | It needs at least 8 weeks with 400 clean, cold hours, after a first week that only starts the calculation, so ask for 63 days or more. The default of 30 days is too short. |
+
+- `slow_share` is how much of the response to the outdoor temperature belongs to the slow memory, and `slow_tau_range` which lengths, in hours, fit your data about equally well. Lengths from 12 to 96 hours are tried: under a day can be heavy outer walls.
+- `held_out` compares the daily error with one memory and with two, on weeks the calculation has not seen.
+- More data helps a lot. In simulations, a slow memory of 30 % was found in about 4 of 10 cases with 90 days and 8 of 10 with eleven months. The hourly log holds 90 days unless you choose a longer retention or *Archive*.
+- If you turn up the heat after cold days, it looks the same as a slow memory. So does a sensor that has shown too little for a while.
+
+```yaml
+action: heating_analytics.calibrate_inertia
+data:
+  days: 90
+```
 
 ---
 
@@ -1018,6 +1092,10 @@ Jump-start learning by importing historical data.
   - `cloud_coverage`: Column name for cloud coverage percentage 0-100 (optional)
   - `is_auxiliary`: Column name for boolean flag indicating auxiliary heating (optional). Accepts `1`, `true`, `yes`, `on`.
 
+Only completed hours are imported. Rows for the current hour or later are skipped, since the integration logs those hours itself. Hours that are already logged are kept as they are.
+
+Times without a time zone are read as local time. Times with one, such as `2023-01-01T00:00:00Z`, are converted.
+
 **Example CSV:**
 ```csv
 Date,Energy_kWh,Avg_Temp,Wind_Avg,Gust_Max,Cloud_Cover_Pct,Fireplace
@@ -1067,17 +1145,48 @@ data:
 - Check that weather entity provides cloud coverage
 - Consider using Open-Meteo for more accurate solar data
 
+**"The integration does not start: the stored data could not be read"**
+- Nothing is changed, and Home Assistant tries again by itself. If it does not help, the Home Assistant log says which file and why, most often a disk problem.
+
+**"A notification says part of the stored data could not be used"**
+- The integration runs without that part, and the next save writes only what is left. The whole file as it was is kept as `heating_analytics_load_error_<date>_<id>.json` in the configuration folder. Restore a backup with `restore_data`, or that file once it is repaired. Please report it, with the error from the log.
+
 **"A repair notice says the irradiance data has stopped"**
 - Your weather provider stopped supplying direct and diffuse sunlight while the 4D solar model is on. The model now runs on an estimate from cloud coverage, where the standard 3D model is better. Switch the 4D model off in the reconfigure settings, or fix the weather source. The notice clears by itself when the data comes back.
+
+**"A repair notice says an energy sensor no longer exists or has stopped reporting"**
+- The notice comes after 2 hours when the sensor is gone from Home Assistant, and after 24 hours without a reading when it is unavailable. Until the sensor is back, its unit does not learn and its consumption is missing from the total.
+- Choose a replacement in the notice to keep everything the unit has learned. To drop the unit, remove the sensor under Reconfigure.
+- If the unit is only out of use for the season, set its mode to Off. The notice then goes away at the next full hour.
+- Ignoring the notice only hides it. If the sensor comes back and goes away again later, you get a new one.
+
+**"A repair notice says a unit is set to Off but uses electricity"**
+- The notice comes when a unit's mode has been `off` for three full days in a row and it used at least 0.2 kWh on each of them. Hours below 0.05 kWh are not counted, so ordinary standby does not trigger it.
+- While the mode is `off`, the unit's consumption is neither learned nor expected, and shows up as extra consumption. Choose heating or cooling in the notice. For guests or hot water, choose that mode on the unit's Mode entity.
+- If an automation sets the mode, for example one made from the climate sync blueprint, correct that as well, or it will set the mode back to `off`.
+- Hours already logged as `off` are not learned afterwards, not even by retraining.
+- Ignoring the notice hides it until the unit has used next to nothing for three days or its mode is changed. If it happens again later, you get a new one.
+
+**"A repair notice says meter readings are still marked as invalid"**
+- The notice comes 14 days after you marked a sensor's readings as wrong without an end. While the mark is open, the unit does not learn, and neither does the whole house when the unit is 10 % or more of it.
+- When the meter is right again, run `remove_invalid_period` with `start` set to when that was. The notice goes away at once. Replacing the sensor with `replace_sensor_source` also ends the mark.
+- Removing the sensor from the integration does not end the mark. It keeps counting for the house until you end it with `remove_invalid_period`.
+- Ignoring the notice hides it for as long as this mark is open.
+
+**"A repair notice says old hours cannot be archived"**
+- The integration has failed to write archive files for about an hour or more, usually because the disk is full. Nothing is lost: the hours stay in the main file, which grows until the archive works again. A new attempt is made every hour, and the notice goes away when one succeeds.
+
+**"A repair notice says archive files cannot be read"**
+- The notice names the files. The hours in a month's file are left out of calculations that look that far back. A file named `edit` notes a sensor you have replaced: until it is back, hours from before the replacement have the old sensor's name. Everything else works.
+- Copy the same files from a Home Assistant backup into the folder named in the notice, and restart Home Assistant. The files never change after they are written, so any backup that has them will do. If you went back to an older version of the integration, update it again instead.
 
 **"Model learning too slowly"**
 - Increase Learning Rate (e.g., from 0.01 to 0.02)
 - Import historical data to jump-start
 
 **"Deviation alerts during normal cycling"**
-- This is expected for hysteresis-based systems (thermostats cycle on/off)
-- The system filters out most false positives automatically
-- Reduce sensitivity if needed
+- Use `unusual_above` / `unusual_below` on *Deviation Today* in your automation, not the deviation itself: they wait 30 minutes and ignore short swings (see [Alerts on unusual consumption](#alerts-on-unusual-consumption))
+- For a stricter alert, compare `sensitivity_score` with a limit of your own
 
 **Reporting a problem**
 - Open **Settings → Devices & Services → Heating Analytics**, choose **Download diagnostics** in the three-dot menu, and attach the file to your issue.
@@ -1089,7 +1198,7 @@ data:
 ## Logging & History
 
 **Hourly Logging:**
-- Keeps detailed log with configurable retention (90 / 180 / 365 days, default 90)
+- Keeps a detailed log for 90 days (default), 180 days or 365 days, or for good with *Archive*
 - Includes: temperature, wind, wind direction (when the weather entity supplies it), humidity, expected vs actual energy, per-unit energy and modes, and which units' meters reported
 - Available attributes on `sensor.heating_analytics_last_hour_deviation`:
   - `model_updated_temp_category`: Temperature bucket used for learning
@@ -1100,6 +1209,24 @@ data:
 **Daily Logging:**
 - Stores aggregated daily stats indefinitely
 - Includes: kWh, Avg Temp, TDD, wind conditions, forecast accuracy
+
+### Hourly log and archive
+
+You choose how long the hourly log is kept in the advanced settings, at setup or later under **Reconfigure**:
+
+- **90, 180 or 365 days:** older hours are deleted for good. That also happens when you change to fewer days.
+- **Archive:** nothing is deleted. When a whole month is more than 90 days old, it is moved to a small compressed file. Services that look further back use these files by themselves. They still look at most 365 days back unless you ask for more with their number of days.
+
+| Home with 12 energy sensors | Main file, rewritten every hour | Archive files |
+|---|---|---|
+| 365 days | about 39 MB | – |
+| Archive | at most about 17 MB | about 1–2 MB per year |
+
+Fewer sensors take less space.
+
+- The archive files are in `.storage/heating_analytics_archive_<entry id>/` in the configuration directory, so Home Assistant's own backups include them. The file from `backup_data` holds the archived hours as well.
+- You can change your choice at any time. From a number of days to Archive, everything still in the log is kept from then on; hours already deleted do not come back. From Archive to a number of days, the log is filled from the archive, and the files stay but get no new hours. Choose Archive again and they are used again. What was deleted in the meantime is missing.
+- **Going back to a version without the archive:** choose 365 days first, and install the older version afterwards. The log then holds up to a year again, and the older version keeps it. If you go back with *Archive* still chosen, the older version sees only the last 90–121 days and keeps up to 180. The archive files are left alone either way, and are used again when you update and choose *Archive*. If you replace a sensor while you use that version, archived hours keep the old sensor's name after you update again.
 
 ---
 

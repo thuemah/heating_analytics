@@ -32,6 +32,7 @@ from custom_components.heating_analytics.const import (
     BP_CALIBRATION_SOLAR_REFERENCE_QUANTILE,
     BP_CALIBRATION_SOLAR_SHIFT_MAX_C,
 )
+from tests.helpers import bind_full_log
 
 
 def _hourly_temps(mean: float, amp: float = 4.0) -> list[float]:
@@ -116,7 +117,7 @@ def _coord(history, *, bp: float = 17.0, correlation=None, hourly_log=None,
     coord.balance_point = bp
     coord.inertia_weights = inertia_weights
     coord.wind_threshold = wind_threshold
-    return coord
+    return bind_full_log(coord)
 
 
 def _days(history, **kw):

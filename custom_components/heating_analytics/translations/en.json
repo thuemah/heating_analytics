@@ -1,7 +1,7 @@
 {
   "config": {
     "error": {
-      "sensor_swap_detected": "It looks like you are replacing a sensor. Revert this change and use the 'Heating Analytics: Replace Sensor' service call instead — this is the only way to preserve the learned history for the removed sensor.",
+      "sensor_swap_detected": "It looks like you are replacing a sensor. Revert this change and use the 'Heating Analytics: Replace sensor' service call instead — this is the only way to preserve the learned history for the removed sensor.",
       "weather_entity_required": "Please select a weather provider to continue.",
       "weather_entity_not_found": "The selected weather provider is no longer available. Please select another one.",
       "weather_missing_temperature": "This weather provider does not supply current temperature data. Please choose a different provider or connect a dedicated outdoor temperature sensor.",
@@ -93,7 +93,7 @@
           "solar_redistribution_tau_hours": "Time constant (hours) of the exponential-decay kernel used by the tail redistribution. Larger τ spreads more weight to older lags; smaller τ concentrates weight on the most recent hour. Default 2.0 h gives a balanced 3-hour tail. Only active when α > 0.",
           "csv_auto_logging": "Write detailed hourly and daily logs to CSV files for external analysis.",
           "max_energy_delta": "Hourly readings above this value (kWh) are ignored to prevent sensor glitches from corrupting the model.",
-          "hourly_log_retention_days": "How many days of hourly-resolution data to keep. Longer retention enables cross-seasonal retraining and deeper diagnostics. 90 days is conservative (recommended for Raspberry Pi); 365 days uses approximately 9 MB of storage. Reducing this value permanently deletes hourly data beyond the new limit — daily summaries are not affected."
+          "hourly_log_retention_days": "How long the data for every single hour is kept. Retraining and calibration work from it. With 90, 180 or 365 days, older hours are deleted for good, also when you choose fewer days than before. With Archive nothing is deleted: old hours are moved to small compressed files, about 1–2 MB per year, and are used automatically when a calculation looks further back. Archive also keeps the main file small. That file is rewritten every hour; with 12 energy sensors it is about 39 MB at 365 days, and at most about 17 MB with Archive. Fewer sensors take less. If you change from Archive to a number of days, the archive files are kept. Daily summaries are always kept."
         }
       },
       "feature_config": {
@@ -139,7 +139,7 @@
         "data_description": {
           "name": "A name for this integration instance.",
           "weather_entity": "Used for forecasts, wind data, and as a fallback temperature source.",
-          "energy_sensors": "Add new heaters or permanently remove old ones. Do not use this field to replace a renamed or broken sensor — removing and re-adding a sensor destroys its learned history. Use the 'Heating Analytics: Replace Sensor' service call for that instead.",
+          "energy_sensors": "Add new heaters or permanently remove old ones. Do not use this field to replace a renamed or broken sensor — removing and re-adding a sensor destroys its learned history. Use the 'Heating Analytics: Replace sensor' service call for that instead.",
           "outdoor_temp_sensor": "Recommended. A local sensor improves accuracy. If left blank, the weather provider's current temperature is used as a fallback.",
           "ghi_sensor": "Optional. A local pyranometer or scraped weather-station value reporting Global Horizontal Irradiance in W/m². Logged per hour and surfaced in the ghi_signal_agreement diagnostic to validate the cloud_coverage-based solar pipeline against an independent measurement. No model effect until evidence justifies pipeline integration."
         }
@@ -211,7 +211,7 @@
           "experimental_4d_primary": "The 4D model separates direct and diffuse sunlight, which is more accurate — but only if your weather provider actually supplies that data. Where it does not, the values are derived from cloud cover and the 3D model is the better choice. Run the 'diagnose_solar' service and check 'four_d_readiness' to see where your installation stands. Switching either way is safe: both models keep learning in parallel.",
           "csv_auto_logging": "Write detailed hourly and daily logs to CSV files for external analysis.",
           "max_energy_delta": "Hourly readings above this value (kWh) are ignored to prevent sensor glitches from corrupting the model.",
-          "hourly_log_retention_days": "How many days of hourly-resolution data to keep. Longer retention enables cross-seasonal retraining and deeper diagnostics. 90 days is conservative (recommended for Raspberry Pi); 365 days uses approximately 9 MB of storage. Reducing this value permanently deletes hourly data beyond the new limit — daily summaries are not affected."
+          "hourly_log_retention_days": "How long the data for every single hour is kept. Retraining and calibration work from it. With 90, 180 or 365 days, older hours are deleted for good, also when you choose fewer days than before. With Archive nothing is deleted: old hours are moved to small compressed files, about 1–2 MB per year, and are used automatically when a calculation looks further back. Archive also keeps the main file small. That file is rewritten every hour; with 12 energy sensors it is about 39 MB at 365 days, and at most about 17 MB with Archive. Fewer sensors take less. If you change from Archive to a number of days, the archive files are kept. Daily summaries are always kept."
         }
       },
       "reconfigure_feature_config": {
@@ -252,17 +252,802 @@
   "issues": {
     "dni_dhi_outage": {
       "title": "Solar irradiance data is no longer available",
-      "description": "The 4D solar model is switched on for **{name}**, but your weather provider has stopped supplying direct and diffuse irradiance. Only {real_hours} of the last {hours} daylight hours carried it.\n\nWithout that data those two values are derived from a single cloud-cover percentage, and on that input the 4D model is less accurate than the simpler one it replaced. Your predictions are still running, but on the weaker model.\n\nSwitch back to the 3D solar model? Nothing is lost by doing so — the 4D model keeps learning in the background, and you can switch back whenever your provider starts supplying irradiance again.",
       "fix_flow": {
         "step": {
           "confirm": {
             "title": "Switch back to the 3D solar model",
-            "description": "This turns off the 4D solar model and reloads the integration. Learned data is kept."
+            "description": "The 4D solar model is switched on for **{name}**, but your weather provider has stopped supplying direct and diffuse irradiance. Only {real_hours} of the last {hours} daylight hours carried it.\n\nWithout that data those two values are derived from a single cloud-cover percentage, and on that input the 4D model is less accurate than the simpler one it replaced. Your predictions are still running, but on the weaker model.\n\nConfirm to switch back to the 3D solar model and reload the integration. Nothing you have learned is lost: the 4D model keeps learning in the background, and you can switch back when your provider supplies irradiance again."
           }
         },
         "abort": {
           "entry_not_found": "This installation could not be found, so nothing was changed. It may have been removed since the notice appeared. The notice can be safely dismissed."
         }
+      }
+    },
+    "energy_sensor_missing": {
+      "title": "Energy sensor no longer exists: {sensor}",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Energy sensor no longer exists",
+            "description": "**{sensor}** is set up as an energy sensor in **{name}**, but Home Assistant no longer has it. Nothing has been recorded from it since {since}.\n\nWhile it is gone, this unit does not learn, and its consumption is missing from the total. If the unit normally accounts for at least 10 % of the expected consumption, learning for the whole house is paused as well.\n\n**What you can do**\n\n- **Is there a replacement?** Choose it in the next step. What the unit has learned is kept.\n- **Do you no longer want the unit here?** Remove the sensor under *Reconfigure* on the integration. That deletes what the unit has learned.\n- **Is the unit only out of use for the season?** Set its *Mode* to `off`.\n- **Do you just want to hide the notice?** Ignore it. That changes nothing else: learning stays paused as described above. If the sensor comes back and goes away again later, you get a new notice.\n\nThe notice goes away by itself when the sensor is back.",
+            "menu_options": {
+              "replace": "Choose a replacement sensor",
+              "ignore": "Ignore"
+            }
+          },
+          "replace": {
+            "title": "Choose a replacement sensor",
+            "description": "The new sensor takes over for **{sensor}** in **{name}**. What the unit has learned and its settings are kept, and the integration is reloaded.",
+            "data": {
+              "new_entity_id": "New sensor"
+            }
+          }
+        },
+        "error": {
+          "already_configured": "This sensor is already in use in the integration. Choose another one.",
+          "entity_not_found": "Home Assistant has no value for this sensor. Check that it exists and is enabled.",
+          "replace_failed": "The sensor could not be replaced, and nothing was changed. See the Home Assistant log for the reason."
+        },
+        "abort": {
+          "entry_not_found": "This installation no longer exists, so nothing was changed.",
+          "already_resolved": "This notice no longer applies. The sensor is back, or the integration no longer uses it.",
+          "issue_ignored": "The notice is ignored. This unit's learning is still paused, and so is learning for the whole house if the unit normally accounts for at least 10 % of the expected consumption. If the unit is simply not in use, set its *Mode* to `off` instead.",
+          "not_loaded": "The integration is not running right now, so the sensor could not be replaced. Check that it is enabled, and try again."
+        }
+      }
+    },
+    "energy_sensor_unavailable": {
+      "title": "Energy sensor has stopped reporting: {sensor}",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Energy sensor has stopped reporting",
+            "description": "**{sensor}** in **{name}** has no value. Nothing has been recorded from it since {since}. The device may be offline, or the sensor may be disabled in Home Assistant.\n\nWhile it is gone, this unit does not learn, and its consumption is missing from the total. If the unit normally accounts for at least 10 % of the expected consumption, learning for the whole house is paused as well.\n\n**What you can do**\n\n- **Is there a replacement?** Choose it in the next step. What the unit has learned is kept.\n- **Do you no longer want the unit here?** Remove the sensor under *Reconfigure* on the integration. That deletes what the unit has learned.\n- **Is the unit only out of use for the season?** Set its *Mode* to `off`.\n- **Do you just want to hide the notice?** Ignore it. That changes nothing else: learning stays paused as described above. If the sensor comes back and goes away again later, you get a new notice.\n\nThe notice goes away by itself when the sensor is back.",
+            "menu_options": {
+              "replace": "Choose a replacement sensor",
+              "ignore": "Ignore"
+            }
+          },
+          "replace": {
+            "title": "Choose a replacement sensor",
+            "description": "The new sensor takes over for **{sensor}** in **{name}**. What the unit has learned and its settings are kept, and the integration is reloaded.",
+            "data": {
+              "new_entity_id": "New sensor"
+            }
+          }
+        },
+        "error": {
+          "already_configured": "This sensor is already in use in the integration. Choose another one.",
+          "entity_not_found": "Home Assistant has no value for this sensor. Check that it exists and is enabled.",
+          "replace_failed": "The sensor could not be replaced, and nothing was changed. See the Home Assistant log for the reason."
+        },
+        "abort": {
+          "entry_not_found": "This installation no longer exists, so nothing was changed.",
+          "already_resolved": "This notice no longer applies. The sensor is back, or the integration no longer uses it.",
+          "issue_ignored": "The notice is ignored. This unit's learning is still paused, and so is learning for the whole house if the unit normally accounts for at least 10 % of the expected consumption. If the unit is simply not in use, set its *Mode* to `off` instead.",
+          "not_loaded": "The integration is not running right now, so the sensor could not be replaced. Check that it is enabled, and try again."
+        }
+      }
+    },
+    "off_unit_in_use": {
+      "title": "Unit is set to Off but uses electricity: {sensor}",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Unit is set to Off but uses electricity",
+            "description": "The *Mode* of **{sensor}** in **{name}** is `off`, but the unit used about **{kwh} kWh** a day from {first_day} to {last_day}.\n\nWhile the mode is `off`, the unit's consumption is neither learned nor expected, so it shows up as extra consumption.\n\n**What you can do**\n\n- **Does the unit heat or cool your home?** Choose the right mode below. The unit then learns from now on. Hours already logged as `off` are not learned afterwards.\n- **Is it used for guests or hot water?** Choose that mode on the unit's *Mode* entity instead.\n- **Is the mode set by an automation?** Correct the automation too, for example one made from the *Climate State Sync* blueprint. Otherwise it sets the mode back to `off`.\n- **Do you just want to hide the notice?** Ignore it. It then stays hidden until the unit has stopped using electricity or its mode has been changed. If it happens again after that, you get a new notice.\n\nThe notice goes away by itself when the mode is changed, or when the unit has used next to nothing for three days.",
+            "menu_options": {
+              "set_heating": "Set the mode to heating",
+              "set_cooling": "Set the mode to cooling",
+              "ignore": "Ignore"
+            }
+          }
+        },
+        "abort": {
+          "entry_not_found": "This installation no longer exists, so nothing was changed.",
+          "already_resolved": "This notice no longer applies, so nothing was changed. The mode is no longer `off`, the unit has stopped using electricity, or the integration no longer uses the sensor.",
+          "issue_ignored": "The notice is ignored. The unit's consumption is still neither learned nor expected as long as the mode is `off`.",
+          "not_loaded": "The integration is not running right now, so the mode could not be changed. Check that it is enabled, and try again."
+        }
+      }
+    },
+    "invalid_mark_open": {
+      "title": "Meter readings still marked as invalid: {sensor}",
+      "description": "The readings from **{sensor}** in **{name}** are marked as invalid from {since}, and the mark has no end.\n\nWhile it is open, nothing is learned from the unit. If the unit is 10 % or more of the house, nothing is learned for the whole house either.\n\n**What you can do**\n\n- **Does the meter show right values again?** Go to *Developer tools → Actions* and run *Remove mark for invalid meter readings*. Choose the sensor, and set *From* to when the values were right again. The wrong hours then stay marked. If you leave *From* empty, all marks on the sensor are removed.\n- **Have you got a new meter?** Run *Replace sensor*. The mark then ends by itself.\n- **Have you removed the sensor from the integration?** Run *Remove mark for invalid meter readings* with *From* set to when you removed it. Until then the mark still counts for the house.\n- **Is the meter still wrong?** Ignore the notice. It stays hidden for as long as this mark is open."
+    },
+    "archive_write_failed": {
+      "title": "Old hours cannot be archived",
+      "description": "**{name}** could not move old hours to the archive, and has tried more than once. Nothing is lost: the hours stay in the main file and are still used, but that file grows until the archive works again.\n\nThe usual reason is a full or read-only disk. Free up some space, and check that Home Assistant can write to the folder `{folder}` in its configuration directory.\n\nThe error was: `{error}`\n\nA new attempt is made every hour, and the notice goes away by itself when one succeeds."
+    },
+    "archive_unreadable": {
+      "title": "Archive files cannot be read",
+      "description": "**{name}** cannot use these files in the hourly archive:\n\n{files}\n\n- **A file named after a month:** its hours are left out when a calculation looks that far back.\n- **A file named `edit`:** it notes a later change to older hours, usually that you replaced a sensor. Until it is back, those hours still have the old sensor's name, and the unit's history before the replacement is not used.\n\nThe rest of the archive is used as usual.\n\n**What you can do**\n\n- **Is a file damaged?** Take the same file out of a Home Assistant backup, and put it in the folder `{folder}` in the configuration directory. The files are never changed after they are written, so any backup that has the file will do. Then restart Home Assistant.\n- **Have you gone back to an older version of the integration?** The files may have been written by the newer one. Update again.\n- **Do you not have the file any more?** Delete it if it is still there, or ignore the notice. Everything else works without it.\n\nThe Home Assistant log says what is wrong with each file. If a file still cannot be read, the notice comes back the next time a calculation needs it."
+    }
+  },
+  "services": {
+    "import_from_csv": {
+      "name": "Import from CSV",
+      "description": "Adds historical hours from a CSV file to the history and, if you want, teaches the model from them. Hours that are already logged are kept.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to import into. Leave empty for the first one."
+        },
+        "file_path": {
+          "name": "File path",
+          "description": "Absolute path to the CSV file. Must be inside the Home Assistant config directory or a directory in `allowlist_external_dirs`."
+        },
+        "column_mapping": {
+          "name": "Column mapping",
+          "description": "Which column in the file holds each value: `timestamp`, `temperature`, `energy`, `wind_speed`, `wind_gust`, `cloud_coverage`, `is_auxiliary`, `direct_normal_irradiance`, `diffuse_radiation`. `timestamp` and `temperature` are needed to import consumption. Without `energy`, the file only adds weather to hours already logged."
+        },
+        "update_model": {
+          "name": "Teach the model",
+          "description": "On: the imported hours also train the model. Off: they only go into the history and graphs, and what the model has learned is left alone."
+        }
+      }
+    },
+    "export_to_csv": {
+      "name": "Export to CSV",
+      "description": "Writes the daily history or the hourly log to a CSV file.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to export from. Leave empty for the first one."
+        },
+        "file_path": {
+          "name": "File path",
+          "description": "Absolute path to the file to write, such as `/config/heating.csv`. Must be inside the Home Assistant config directory or a directory in `allowlist_external_dirs`."
+        },
+        "export_type": {
+          "name": "Data",
+          "description": "Daily history or hourly log."
+        }
+      }
+    },
+    "retrain_from_history": {
+      "name": "Retrain model from history",
+      "description": "Replays the hourly log through the learning rules with your current settings, for example after a changed balance point, thermal inertia or wind threshold. It is never required: the model adapts on its own as new hours come in. Run a preview first.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to retrain. Leave empty for the first one."
+        },
+        "days_back": {
+          "name": "Days back",
+          "description": "Use only the latest days of the hourly log. Leave empty for all of it, up to 365 days."
+        },
+        "reset_first": {
+          "name": "Clear the model first",
+          "description": "Off: the replay refines what the model knows. On: everything learned is cleared and rebuilt from the hourly log alone. Temperatures the log does not cover, often the coldest days, are then lost."
+        },
+        "dry_run": {
+          "name": "Preview only",
+          "description": "Runs the same retrain on a copy and saves nothing. The response shows what would change in the model and in the predictions for the last 30 days."
+        },
+        "experimental_cop_smear": {
+          "name": "Spread days by heat pump efficiency (experimental)",
+          "description": "Only for daily learning (Track B) with the Heat Pump MPC integration installed: spreads each day over its hours by the heat pump's efficiency instead of evenly."
+        }
+      },
+      "sections": {
+        "more_options": {
+          "name": "More options"
+        }
+      }
+    },
+    "retrain_unit_from_history": {
+      "name": "Retrain one unit from history",
+      "description": "Replays the hourly log for one unit's own model. The model for the whole house, and the unit's solar and auxiliary heat values, are left as they are.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "unit_entity_id": {
+          "name": "Energy sensor",
+          "description": "The unit to retrain."
+        },
+        "reset_first": {
+          "name": "Clear the unit first",
+          "description": "Off: the replay refines what is learned. On: the unit's model is cleared and rebuilt from the hourly log alone."
+        },
+        "dry_run": {
+          "name": "Preview only",
+          "description": "Shows what would change without saving anything."
+        },
+        "days_back": {
+          "name": "Days back",
+          "description": "Use only the latest days of the hourly log. Leave empty for all of it, up to 365 days."
+        }
+      }
+    },
+    "reset_learning_data": {
+      "name": "Reset learning data",
+      "description": "Deletes everything the model has learned, for all units. History and settings are kept. This cannot be undone, so make a backup first.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to reset. Leave empty for the first one."
+        }
+      }
+    },
+    "reset_forecast_accuracy": {
+      "name": "Reset forecast accuracy",
+      "description": "Clears the record of how well the forecasts have matched. Energy history and the model are kept.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to reset. Leave empty for the first one."
+        }
+      }
+    },
+    "backup_data": {
+      "name": "Back up data",
+      "description": "Saves the learned model, the history and the unit modes to a JSON file.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to back up. Leave empty for the first one."
+        },
+        "file_path": {
+          "name": "File path",
+          "description": "Absolute path to the file to write, such as `/config/heating_backup.json`. Must be inside the Home Assistant config directory or a directory in `allowlist_external_dirs`."
+        }
+      }
+    },
+    "restore_data": {
+      "name": "Restore backup",
+      "description": "Replaces the learned model and the history with those in a backup file. **What you have now is overwritten.**",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to restore into. Leave empty for the first one."
+        },
+        "file_path": {
+          "name": "File path",
+          "description": "Absolute path to the backup file. Must be inside the Home Assistant config directory or a directory in `allowlist_external_dirs`."
+        }
+      }
+    },
+    "reset_unit_learning_data": {
+      "name": "Reset one unit's learning",
+      "description": "Deletes what the model has learned about one unit, for example after insulation work in a room. Recent samples are kept, so that it gets going again sooner.",
+      "fields": {
+        "entity_id": {
+          "name": "Energy sensor",
+          "description": "The unit to reset."
+        }
+      }
+    },
+    "replace_sensor_source": {
+      "name": "Replace sensor",
+      "description": "Moves a unit to a new energy sensor and takes its history and everything learned with it. Use this after a change of hardware. When you only rename a sensor in Home Assistant, the integration follows by itself.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to change. Leave empty for every instance that uses the old sensor."
+        },
+        "old_entity_id": {
+          "name": "Old sensor",
+          "description": "The energy sensor the unit uses now."
+        },
+        "new_entity_id": {
+          "name": "New sensor",
+          "description": "The energy sensor that takes over. It must exist, and no other unit can use it."
+        }
+      }
+    },
+    "compare_periods": {
+      "name": "Compare periods",
+      "description": "Compares consumption and weather in two periods. The result is shown on the *Period Comparison* sensor. A positive difference means that period 1 is higher.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to compare. Leave empty for the first one."
+        },
+        "period_1_start": {
+          "name": "Period 1 start",
+          "description": "First day of the period you want to look at."
+        },
+        "period_1_end": {
+          "name": "Period 1 end",
+          "description": "Last day of the period you want to look at."
+        },
+        "period_2_start": {
+          "name": "Period 2 start",
+          "description": "First day of the period to compare with."
+        },
+        "period_2_end": {
+          "name": "Period 2 end",
+          "description": "Last day of the period to compare with."
+        }
+      }
+    },
+    "reset_solar_learning": {
+      "name": "Reset solar learning",
+      "description": "Deletes what the model has learned about the sun, for one unit or all. It can be learned again from the hourly log at once. The rest of the model is kept.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to reset. Leave empty for the first one."
+        },
+        "unit_entity_id": {
+          "name": "Energy sensor",
+          "description": "Leave empty for all units."
+        },
+        "replay_from_history": {
+          "name": "Learn again from history",
+          "description": "Replays the hourly log after the reset. Useful after changing which facades have screens."
+        },
+        "days_back": {
+          "name": "Days back",
+          "description": "Replay only the latest days of the hourly log. Leave empty for all of it, up to 365 days. Has no effect unless the sun is learned again from history."
+        }
+      }
+    },
+    "batch_fit_solar": {
+      "name": "Fit solar coefficients (advanced)",
+      "description": "Works out how much the sun saves each unit from many days at once, for heating and cooling separately. Helps when the hourly learning gets nowhere, typically in rooms that get the sun when it is mild and little heat is needed. The result is blended with what is already learned.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "unit_entity_id": {
+          "name": "Energy sensor",
+          "description": "Leave empty for all units."
+        },
+        "days_back": {
+          "name": "Days back",
+          "description": "How many of the latest days in the hourly log to use. After an upgrade, 14–30 days keeps out hours logged under the old rules."
+        },
+        "dry_run": {
+          "name": "Preview only",
+          "description": "Shows what would change without saving anything."
+        },
+        "seed_live_window": {
+          "name": "Restart the live learner with these hours",
+          "description": "Also replaces the hours the live solar learner works from with the ones used here. Has no effect in a preview."
+        }
+      },
+      "sections": {
+        "more_options": {
+          "name": "More options"
+        }
+      }
+    },
+    "batch_fit_solar_4d": {
+      "name": "Fit 4D solar coefficients (advanced)",
+      "description": "The same as *Fit solar coefficients*, for the optional 4D solar model that treats direct and diffuse sunlight separately. It affects predictions only when the 4D model is switched on.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "unit_entity_id": {
+          "name": "Energy sensor",
+          "description": "Leave empty for all units."
+        },
+        "days_back": {
+          "name": "Days back",
+          "description": "How many of the latest days in the hourly log to use. After an upgrade, 14–30 days keeps out hours logged under the old rules."
+        },
+        "dry_run": {
+          "name": "Preview only",
+          "description": "Shows what would change without saving anything."
+        }
+      }
+    },
+    "fit_solar_obstruction": {
+      "name": "Find what blocks the sun (advanced)",
+      "description": "Looks for heights of the sun at which terrain, neighbours or an overhang block direct sunlight, per unit and facade. It only suggests: accept a suggestion with *Set a sun obstruction limit*.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "unit_entity_id": {
+          "name": "Energy sensor",
+          "description": "Leave empty for all units."
+        },
+        "days_back": {
+          "name": "Days back",
+          "description": "Leave empty to look at 30, 60 and 90 days and suggest only what holds in at least two of them. A number looks at that period alone, without this check."
+        },
+        "include_cooling": {
+          "name": "Include cooling",
+          "description": "Also uses hours when the unit cools. Limits for an overhang need them."
+        }
+      },
+      "sections": {
+        "more_options": {
+          "name": "More options"
+        }
+      }
+    },
+    "apply_obstruction_gate": {
+      "name": "Set a sun obstruction limit (advanced)",
+      "description": "Accepts one suggestion from *Find what blocks the sun*, or removes a limit. Direct sun outside the limit is then not counted for that unit and facade.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "unit_entity_id": {
+          "name": "Energy sensor",
+          "description": "The unit the limit applies to."
+        },
+        "facade": {
+          "name": "Facade",
+          "description": "The direction the windows face."
+        },
+        "side": {
+          "name": "Type of limit",
+          "description": "Whether something blocks the low sun or the high sun."
+        },
+        "value": {
+          "name": "Height of the sun",
+          "description": "Degrees above the horizon: 2–20 for the low sun, 20–60 for the high sun."
+        },
+        "clear": {
+          "name": "Remove the limit",
+          "description": "Removes the limit instead of setting one. The height is then ignored."
+        },
+        "dry_run": {
+          "name": "Preview only",
+          "description": "Shows what would change without saving anything."
+        }
+      }
+    },
+    "apply_implied_coefficient": {
+      "name": "Apply measured solar coefficient (advanced)",
+      "description": "Saves the solar coefficient that *Diagnose solar model* finds for one unit. Meant for units the ordinary learning cannot handle, such as a heat pump run by the Heat Pump MPC integration. Directions where the value varies over time are skipped.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "unit_entity_id": {
+          "name": "Energy sensor",
+          "description": "The unit to save it for."
+        },
+        "mode": {
+          "name": "Mode",
+          "description": "Heating and cooling have a coefficient each."
+        },
+        "days_back": {
+          "name": "Days back",
+          "description": "How many of the latest days in the hourly log to use. After an upgrade, 14–30 days keeps out hours logged under the old rules."
+        },
+        "dry_run": {
+          "name": "Preview only",
+          "description": "Shows what would change without saving anything."
+        },
+        "force": {
+          "name": "Include unstable directions",
+          "description": "Saves every direction, also those that vary over time. Only when you have checked the values yourself."
+        },
+        "dimension": {
+          "name": "Solar model",
+          "description": "Which of the two solar models to save it in."
+        }
+      },
+      "sections": {
+        "more_options": {
+          "name": "More options"
+        }
+      }
+    },
+    "exit_cooldown": {
+      "name": "End auxiliary cooldown",
+      "description": "After auxiliary heating, such as a wood stove, learning waits until the house has settled. This ends the wait now.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        }
+      }
+    },
+    "get_forecast": {
+      "name": "Get forecast",
+      "description": "Returns the expected consumption hour by hour, with weather, sun and the share of each unit.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "days": {
+          "name": "Days",
+          "description": "How many days ahead."
+        },
+        "isolate_sensor": {
+          "name": "One unit's share",
+          "description": "Returns only what this unit must cover: the whole house minus the other units. Meant for heat pump controllers."
+        },
+        "human_readable": {
+          "name": "Easy to read",
+          "description": "Returns a short summary instead of all the data."
+        }
+      }
+    },
+    "calibrate_wind_thresholds": {
+      "name": "Calibrate wind thresholds",
+      "description": "Suggests the wind speeds that count as strong and extreme for your house, from your own history. Nothing is changed. Set the values in the integration's configuration.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "days": {
+          "name": "Days to analyse",
+          "description": "How many of the latest days to look at."
+        }
+      }
+    },
+    "calibrate_balance_point": {
+      "name": "Calibrate balance point",
+      "description": "Suggests the outdoor temperature at which your house stops needing heat, from the last year of daily history. It suggests a change only when the evidence is clear, and shows why. Nothing is changed. Set the value in the integration's configuration.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        }
+      }
+    },
+    "classify_heat_sources": {
+      "name": "Find heat source types",
+      "description": "Works out from each unit's history what kind of heat source it is, and saves the result. This also runs by itself once a week. A type you have set yourself always wins, and a unit without clear evidence stays unknown.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        }
+      }
+    },
+    "set_heat_source_type": {
+      "name": "Set heat source type",
+      "description": "Sets what kind of heat source a unit is, instead of the type worked out from its history. It changes the same setting as the heat source lists in the integration's configuration.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "unit_entity_id": {
+          "name": "Energy sensor",
+          "description": "The unit to set the type for."
+        },
+        "heat_source_type": {
+          "name": "Heat source type",
+          "description": "Choose automatic to go back to the type worked out from the history."
+        }
+      }
+    },
+    "mark_invalid_period": {
+      "name": "Mark meter readings as invalid",
+      "description": "Tells the integration that one unit's meter showed wrong values for a period. Learning and calibration then leave the unit out for that period, and the whole house too when the unit is 10 % or more of it. The readings and all totals stay as they are, and the mark can be removed again. What has already been learned changes only when you retrain from history.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "unit_entity_id": {
+          "name": "Energy sensor",
+          "description": "The sensor that showed wrong values."
+        },
+        "start": {
+          "name": "From",
+          "description": "When the wrong values began. The whole hour is marked."
+        },
+        "end": {
+          "name": "To",
+          "description": "When the values were right again. Leave empty if they are still wrong: the unit is then not learned until you remove the mark or replace the sensor."
+        },
+        "note": {
+          "name": "Note",
+          "description": "For your own use, for example what was wrong."
+        }
+      }
+    },
+    "remove_invalid_period": {
+      "name": "Remove mark for invalid meter readings",
+      "description": "Makes learning and calibration use a unit's readings again. Use it if you marked the wrong period, or when a meter that was marked without an end shows right values again. What has already been learned changes only when you retrain from history.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "unit_entity_id": {
+          "name": "Energy sensor",
+          "description": "The sensor the mark is on."
+        },
+        "start": {
+          "name": "From",
+          "description": "Remove the mark from this time on. Leave empty to remove it from the beginning."
+        },
+        "end": {
+          "name": "To",
+          "description": "Remove the mark up to this time. Leave empty to remove the rest. With both empty, all marks on the sensor are removed."
+        }
+      }
+    },
+    "calibrate_unit_thresholds": {
+      "name": "Calibrate units' minimum consumption (advanced)",
+      "description": "Works out how little each unit uses while running, from dark hours. Hours below that are too uncertain to learn the sun from. This runs by itself every time Home Assistant starts.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "days": {
+          "name": "Days to analyse",
+          "description": "How many of the latest days to look at."
+        }
+      }
+    },
+    "calibrate_inertia": {
+      "name": "Calibrate thermal inertia",
+      "description": "Finds the thermal inertia setting that explains your consumption best (`recommended_tau`, in hours), and whether the house also has a slower memory, from half a day to several days (`second_memory`). Nothing is changed. Set the value in the integration's configuration.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "days": {
+          "name": "Days to analyse",
+          "description": "How many of the latest days to look at. The slower memory needs at least 63 days from the cold season. The hourly log holds 90 days unless you have chosen more."
+        },
+        "centered_energy_average": {
+          "name": "Smooth the consumption",
+          "description": "Uses a three-hour average of the consumption, to dampen defrosting and other short swings."
+        },
+        "test_asymmetric": {
+          "name": "Test different inertia up and down",
+          "description": "Also tests a house that responds more slowly when it gets colder than when it gets milder."
+        },
+        "test_delta_t_scaling": {
+          "name": "Test inertia by temperature",
+          "description": "Also finds the best value for each five-degree step below the balance point."
+        },
+        "test_exponential_kernel": {
+          "name": "Test up to 72 hours",
+          "description": "Also tests longer values than the setting allows."
+        }
+      },
+      "sections": {
+        "more_options": {
+          "name": "More options"
+        }
+      }
+    },
+    "diagnose_model": {
+      "name": "Diagnose the model",
+      "description": "Checks the learned model and the hourly log for problems, such as consumption that falls when it gets colder, temperatures with few hours, or hours in the wrong mode. Nothing is changed.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "days": {
+          "name": "Days to analyse",
+          "description": "How many of the latest days to look at."
+        }
+      }
+    },
+    "diagnose_solar": {
+      "name": "Diagnose solar model",
+      "description": "Checks how well the model accounts for the sun, per unit and for the whole house. Nothing is changed unless you apply the recommended decay.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "days": {
+          "name": "Days to analyse",
+          "description": "How many of the latest days to look at."
+        },
+        "apply_battery_decay": {
+          "name": "Apply recommended decay",
+          "description": "Saves the recommended value for how fast the house loses heat stored from the sun. Look at the recommendation first. When there is none, nothing is saved, and the response says why."
+        }
+      }
+    },
+    "set_experimental_tobit_live_learner": {
+      "name": "Turn the live solar learner on or off (advanced)",
+      "description": "The live solar learner (Tobit) also learns from hours when the sun covers all the heat needed. It is on by default. Off, all units go back to the simpler learning, also after a restart.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "enabled": {
+          "name": "On",
+          "description": "On or off."
+        },
+        "confirm": {
+          "name": "Confirm",
+          "description": "Needed when you turn it on."
+        }
+      }
+    },
+    "set_tobit_live_entities": {
+      "name": "Limit the live solar learner to some units (advanced)",
+      "description": "Normally the integration decides unit by unit whether the live solar learner (Tobit) can be used. With a list, only the units in it can use it. An empty list goes back to normal.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "entities": {
+          "name": "Energy sensors",
+          "description": "The units that can use it. Leave the list empty for all."
+        }
+      }
+    },
+    "reset_tobit_live_state": {
+      "name": "Restart the live solar learner (advanced)",
+      "description": "Clears the hours the live solar learner (Tobit) works from. The solar coefficients are kept, and the simpler learning takes over until it has enough new hours.",
+      "fields": {
+        "entity_id": {
+          "name": "Instance",
+          "description": "A Heating Analytics sensor from the instance to use. Leave empty for the first one."
+        },
+        "unit_entity_id": {
+          "name": "Energy sensor",
+          "description": "Leave empty for all units."
+        }
+      }
+    }
+  },
+  "selector": {
+    "export_type": {
+      "options": {
+        "daily": "Daily history",
+        "hourly": "Hourly log"
+      }
+    },
+    "facade": {
+      "options": {
+        "s": "South",
+        "e": "East",
+        "w": "West"
+      }
+    },
+    "side": {
+      "options": {
+        "low": "Low sun (terrain, neighbours)",
+        "high": "High sun (overhang)"
+      }
+    },
+    "mode": {
+      "options": {
+        "heating": "Heating",
+        "cooling": "Cooling"
+      }
+    },
+    "dimension": {
+      "options": {
+        "3d": "3D",
+        "4d": "4D",
+        "both": "Both"
+      }
+    },
+    "heat_source_type": {
+      "options": {
+        "auto": "Automatic",
+        "direct_electric": "Direct electric",
+        "ground_source": "Ground source heat pump",
+        "air_to_water": "Air-to-water heat pump",
+        "air_to_air": "Air-to-air heat pump"
+      }
+    },
+    "hourly_log_retention": {
+      "options": {
+        "90": "90 days",
+        "180": "180 days",
+        "365": "365 days",
+        "archive": "Archive"
       }
     }
   }

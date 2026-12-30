@@ -98,20 +98,24 @@ class TestSnapshotScheduling:
     ):
         import inspect
 
-        from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
-
         sensor = HeatingModelComparisonWeekSensor(mock_coordinator, mock_entry)
         sensor.hass = _make_hass(is_running=False)
 
-        await sensor.async_added_to_hass()
+        # Home Assistant's own helper: what it returns can be called after
+        # startup too, unlike the one from async_listen_once, which logs an
+        # error at the first reload.
+        with patch(
+            "custom_components.heating_analytics.sensors.comparison.async_at_started"
+        ) as at_started:
+            await sensor.async_added_to_hass()
 
         assert sensor.hass.async_create_background_task.call_count == 0
-        sensor.hass.bus.async_listen_once.assert_called_once_with(
-            EVENT_HOMEASSISTANT_STARTED, sensor._on_hass_started
-        )
+        at_started.assert_called_once_with(sensor.hass, sensor._on_hass_started)
+        assert at_started.return_value in sensor._on_remove_callbacks
+        sensor.hass.bus.async_listen_once.assert_not_called()
 
-        # The listener must be a coroutine function: the event bus runs plain
-        # sync listeners as executor jobs, off the loop, where the loop-only
+        # The listener must be a coroutine function: Home Assistant runs
+        # plain sync functions as executor jobs, off the loop, where the loop-only
         # scheduling APIs are unavailable.
         assert inspect.iscoroutinefunction(sensor._on_hass_started)
 

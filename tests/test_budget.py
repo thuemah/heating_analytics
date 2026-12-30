@@ -25,6 +25,7 @@ async def test_daily_budget_calculation_integrated(hass: HomeAssistant):
         mock_store.async_load = AsyncMock(return_value={})
         mock_store.async_save = AsyncMock()
 
+        hass.async_add_executor_job = AsyncMock(return_value=[])
         coordinator = HeatingDataCoordinator(hass, entry)
 
         # Setup Time: 12:00 PM

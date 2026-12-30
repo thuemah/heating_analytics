@@ -36,7 +36,6 @@ def test_jensens_inequality_daily_fallback(mock_coordinator):
     mock_coordinator._get_wind_bucket.side_effect = lambda w, ignore_aux=False: "normal"
 
     # Mock solar calculator
-    mock_coordinator.solar.apply_correction.side_effect = lambda v, i, t: v
     mock_coordinator.solar.calculate_saturation.side_effect = lambda net, pot, val: (0.0, 0.0, net)
     mock_coordinator.solar.calculate_unit_coefficient.return_value = {"s": 0.0, "e": 0.0, "w": 0.0}
     mock_coordinator.solar.calculate_unit_solar_impact.return_value = 0.0

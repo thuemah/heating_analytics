@@ -43,7 +43,6 @@ def coordinator(mock_hass):
     # Since we are testing aux overflow here, we can assume solar is 0 or handled simply.
     # Logic: return (0, 0, net_demand)
     coord.solar.calculate_saturation.side_effect = lambda net, pot, val: (0.0, 0.0, net)
-    coord.solar.apply_correction.side_effect = lambda base, impact, val: base
 
     coord.solar_enabled = False
     coord.solar_azimuth = 180

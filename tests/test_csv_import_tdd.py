@@ -1,4 +1,6 @@
 import pytest
+
+from tests.helpers import bind_trim
 from unittest.mock import MagicMock, patch
 from custom_components.heating_analytics.storage import StorageManager
 
@@ -9,7 +11,7 @@ async def test_csv_import_tdd_population(mock_coordinator):
     mock_coordinator.hass.config.path = MagicMock(return_value="/tmp")
     mock_coordinator.balance_point = 17.0
     mock_coordinator.learning_rate = 0.1
-    mock_coordinator._hourly_log_max_entries = 2160
+    bind_trim(mock_coordinator)
     mock_coordinator.solar_enabled = False
     mock_coordinator.daily_learning_mode = False
     mock_coordinator.learning_enabled = True

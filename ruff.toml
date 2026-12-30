@@ -1,0 +1,19 @@
+# Rules that find errors, not style.
+target-version = "py313"
+
+[lint]
+select = [
+    "F",    # pyflakes: undefined or unused names, repeated dict keys
+    "E9",   # syntax errors
+    "PLE",  # pylint errors
+    "B006", # mutable default argument
+    "B015", # comparison whose result is dropped (a forgotten assert)
+    "B018", # expression without effect
+    "B020", # loop variable overrides the iterable
+    "B025", # duplicate except clause
+]
+
+[lint.per-file-ignores]
+# Leftovers in tests are noise; undefined names (F821) and redefined tests
+# (F811) are not.
+"tests/**" = ["F401", "F541", "F841"]

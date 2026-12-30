@@ -1,17 +1,19 @@
 """Coordinator for Heating Analytics."""
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
 from datetime import datetime, timedelta, date
-import math
+from typing import TYPE_CHECKING
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
 )
 from homeassistant.util import dt as dt_util
-from homeassistant.const import UnitOfSpeed
 
 from .helpers import (
     coerce_config_float,
@@ -20,11 +22,15 @@ from .helpers import (
     finite_float,
     first_reported_instants,
     generate_exponential_kernel,
+    guest_model_weight,
     hour_start_utc,
     inertia_samples,
     inertia_temperatures,
     log_entry_instant,
     parse_wind_bearing,
+    rename_unit_in_log_entry,
+    unit_marked_invalid,
+    unit_unique_ids,
     weighted_inertia,
 )
 from .solar import SolarCalculator
@@ -33,18 +39,29 @@ from .statistics import StatisticsManager
 from .learning import (
     LearningManager,
     classify_thermal_regime_from_split,
-    compute_snr_weight,
-    count_active_learnable_units,
     dominant_thermal_regime_from_split,
 )
 from .daily_processor import DailyProcessor
 from .diagnostics import DiagnosticsEngine
+from . import invalid_periods
+from .hourly_archive import (
+    EDIT_RENAME_UNIT, ArchiveError, HourlyArchive, combine_hours, dump_entry, entry_month,
+    next_month_start,
+)
 from .hourly_processor import HourlyProcessor
+from .repairs import archive_files_in_notice, async_check_archive, async_check_open_marks
 from .retrain import RetrainEngine
 from .storage import StorageManager
 from .solar_optimizer import SolarOptimizer
 from .const import (
+    GLOBAL_LEARNING_MISSING_SHARE,
     DOMAIN,
+    ARCHIVE_DEFAULT_READ_DAYS,
+    ARCHIVE_LIVE_DAYS,
+    ARCHIVE_MAX_READ_DAYS,
+    CONF_HOURLY_LOG_ARCHIVE,
+    CONF_HOURLY_LOG_RETENTION_DAYS,
+    DEFAULT_HOURLY_LOG_RETENTION_DAYS,
     CONF_HEAT_SOURCE_TYPES,
     HEAT_SOURCE_AUTO,
     HEAT_SOURCE_RUN_INTERVAL_DAYS,
@@ -90,16 +107,10 @@ from .const import (
     ATTR_MIDNIGHT_FORECAST,
     ATTR_FORECAST_UNCERTAINTY,
     ATTR_DEVIATION_BREAKDOWN,
-    ATTR_FORECAST_BLEND_CONFIG,
-    ATTR_FORECAST_ACCURACY_BY_SOURCE,
     ATTR_FORECAST_DETAILS,
     KEY_FORECAST_ACCURACY_INTERNAL,
     ATTR_SOLAR_POTENTIAL,
-    ATTR_SOLAR_GAIN_NOW,
     ATTR_RECOMMENDATION_STATE,
-    RECOMMENDATION_MAXIMIZE_SOLAR,
-    RECOMMENDATION_INSULATE,
-    RECOMMENDATION_MITIGATE_SOLAR,
     DEFAULT_WIND_THRESHOLD,
     DEFAULT_BALANCE_POINT,
     DEFAULT_WIND_GUST_FACTOR,
@@ -124,15 +135,8 @@ from .const import (
     CONF_AUX_AFFECTED_ENTITIES,
     CONF_EXPERIMENTAL_4D_PRIMARY,
     DEFAULT_EXPERIMENTAL_4D_PRIMARY,
-    DEFAULT_SOLAR_LEARNING_RATE,
-    DEFAULT_SOLAR_COEFF_HEATING,
-    DEFAULT_SOLAR_COEFF_COOLING,
     ENERGY_GUARD_THRESHOLD,
     CLOUD_COVERAGE_MAP,
-    WIND_UNIT_MS,
-    WIND_UNIT_KMH,
-    WIND_UNIT_KNOTS,
-    LEARNING_BUFFER_THRESHOLD,
     CONF_OUTDOOR_TEMP_SOURCE,
     CONF_WIND_SOURCE,
     CONF_WIND_GUST_SOURCE,
@@ -144,7 +148,6 @@ from .const import (
     CONF_INDOOR_TEMP_SENSOR,
     CONF_THERMAL_MASS,
     DEFAULT_THERMAL_MASS,
-    DEFAULT_DAILY_LEARNING_RATE,
     CONF_DAILY_LEARNING_MODE,
     CONF_TRACK_C,
     CONF_MPC_ENTRY_ID,
@@ -154,32 +157,30 @@ from .const import (
     COOLING_WIND_BUCKET,
     MODE_HEATING,
     MODE_COOLING,
-    MODE_OFF,
     MODE_GUEST_HEATING,
     MODE_GUEST_COOLING,
+    GUEST_MODES,
     MODE_DHW,
-    MODES_EXCLUDED_FROM_GLOBAL_LEARNING,
-    SNR_WEIGHT_FLOOR,
-    SNR_WEIGHT_K,
     DEFAULT_CSV_AUTO_LOGGING,
     DEFAULT_CSV_HOURLY_PATH,
     DEFAULT_CSV_DAILY_PATH,
     DEFAULT_CLOUD_COVERAGE,
-    MIXED_MODE_LOW,
-    MIXED_MODE_HIGH,
-    DUAL_INTERFERENCE_THRESHOLD,
-    COOLDOWN_MIN_HOURS,
-    COOLDOWN_MAX_HOURS,
-    COOLDOWN_CONVERGENCE_THRESHOLD,
     SOLAR_BATTERY_DECAY,
     CONF_BATTERY_THERMAL_FEEDBACK_K,
     DEFAULT_BATTERY_THERMAL_FEEDBACK_K,
 )
 
+if TYPE_CHECKING:
+    from .observation import ModelState, ObservationCollector
+
 _LOGGER = logging.getLogger(__name__)
 
 class HeatingDataCoordinator(DataUpdateCoordinator):
     """Class to manage fetching data from the API."""
+
+    # The Archive choice for hourly data (#1167).  Set from the entry.
+    hourly_archive_known = False
+    hourly_archive_enabled = False
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         """Initialize."""
@@ -443,6 +444,8 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
             "accumulated_solar_heating_offset_kwh": 0.0,
             "accumulated_solar_cooling_load_kwh": 0.0,
             "accumulated_guest_impact_kwh": 0.0,
+            "accumulated_guest_expected_kwh": 0.0,
+            "guest_projected_deviation_kwh": 0.0,
             "accumulated_aux_impact_kwh": 0.0,
             "accumulated_heating_kwh": 0.0,
             "accumulated_cooling_kwh": 0.0,
@@ -459,6 +462,10 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         # classification run and, per unit, the inferred class with its
         # evidence and hysteresis state, and the user's type if set.
         self._heat_source_state: dict = {"last_run": None, "units": {}}
+        # Periods in which a unit's readings are wrong (invalid_periods.py):
+        # what the user has marked, and what those marks cover.
+        self._invalid_periods: list[dict] = []
+        self._invalid_covers: list = []
         self._daily_individual = {} # { entity_id: kwh_today }
         self._lifetime_individual = {} # { entity_id: kwh_lifetime }
         self._hourly_log = [] # List of dicts for hourly stats
@@ -490,6 +497,10 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         # through to the Option B skip (acceptable edge case).
         self._track_c_snapshot: dict | None = None
         self._track_c_last_snapshot_slot: str | None = None
+
+        # ``guest_model_weight`` per (unit, temp_key) for one hour (its start
+        # instant): it reads the whole log, and the update runs every minute.
+        self._guest_weights: tuple[datetime | None, dict] = (None, {})
 
         # Hourly aggregates are now owned by ObservationCollector (see above).
         # Only daily-scoped accumulators remain here.
@@ -652,9 +663,13 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         self.enable_lifetime_tracking = entry.data.get(CONF_ENABLE_LIFETIME_TRACKING, False)
 
         # Hourly log retention (#820): configurable via config flow
-        from .const import CONF_HOURLY_LOG_RETENTION_DAYS, DEFAULT_HOURLY_LOG_RETENTION_DAYS
         retention_days = entry.data.get(CONF_HOURLY_LOG_RETENTION_DAYS, DEFAULT_HOURLY_LOG_RETENTION_DAYS)
         self._hourly_log_max_entries = int(retention_days) * 24
+        # Archive choice (#1167): old hours are moved to files instead of
+        # deleted.  "Known" once it has been chosen: files may exist.
+        self.hourly_archive_known = CONF_HOURLY_LOG_ARCHIVE in entry.data
+        self.hourly_archive_enabled = entry.data.get(CONF_HOURLY_LOG_ARCHIVE) is True
+        self._archive = HourlyArchive(hass, entry.entry_id)
 
         # Solar Config
         self.solar_enabled = entry.data.get(CONF_SOLAR_ENABLED, DEFAULT_SOLAR_ENABLED)
@@ -757,6 +772,11 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
             _LOGGER.info(f"Backfilled/Enriched {updated_count} daily history entries. Saving data.")
             await self._async_save_data(force=True)
 
+        # After the backfill: the daily summaries are built from hours that
+        # may now leave the live log.
+        if await self._async_align_log_with_archive():
+            await self._async_save_data(force=True)
+
         # Per-unit min-base calibration.  Runs opportunistically on
         # every startup once ≥14 days of log data exist.  Rate-of-change
         # clamp (±50 %) protects against a single anomalous week.  Results
@@ -781,6 +801,209 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
     async def _async_save_data(self, force: bool = False):
         """Save data to storage."""
         await self.storage.async_save_data(force)
+
+    # --- Hourly log retention and archive (hourly_archive.py, #1167) -------
+
+    async def async_trim_hourly_log(self) -> None:
+        """Take the hours that are too old out of the live log.
+
+        Deleted, or with the Archive choice moved to the archive.
+        """
+        if self.hourly_archive_enabled is True:
+            await self._async_archive_old_months()
+            return
+        excess = len(self._hourly_log) - self._hourly_log_max_entries
+        if excess > 0 and self.hourly_archive_known is True and self._archive.write_error:
+            # Archive given up, and the hours it should have taken over at
+            # startup are not stored yet: try again rather than delete them.
+            await self._async_align_log_with_archive()
+            if self._archive.write_error:
+                return
+            excess = len(self._hourly_log) - self._hourly_log_max_entries
+        if excess > 0:
+            del self._hourly_log[:excess]
+
+    async def _async_archive_old_months(self) -> bool:
+        """Move months wholly older than ``ARCHIVE_LIVE_DAYS`` to the archive.
+
+        An hour leaves the live log only when the archive has been read back
+        and holds it exactly as it is.  Whatever goes wrong, the hours stay:
+        the log is then longer than usual until a later attempt succeeds.
+        Returns whether any hours were moved.
+        """
+        cutoff = dt_util.now().date() - timedelta(days=ARCHIVE_LIVE_DAYS)
+
+        def is_old(month: str | None) -> bool:
+            return month is not None and next_month_start(month) <= cutoff
+
+        # In time order: the first entry with a readable timestamp settles it.
+        if not is_old(next(filter(None, map(entry_month, self._hourly_log)), None)):
+            if self._archive.write_error:
+                # What could not be stored is no longer waiting here.
+                self._archive.clear_write_error()
+                self._archive_state_changed()
+            return False
+        async with self._archive.lock:
+            return await self._async_move_to_archive(
+                [entry for entry in self._hourly_log if is_old(entry_month(entry))]
+            )
+
+    async def _async_move_to_archive(self, hours: list[dict]) -> bool:
+        """Move these live entries to the archive.  The caller holds the lock."""
+        moved = 0
+        by_month: dict[str, list[dict]] = {}
+        for entry in hours:
+            by_month.setdefault(entry_month(entry), []).append(entry)
+        try:
+            for month, entries in sorted(by_month.items()):
+                copies = [dump_entry(entry) for entry in entries]
+                await self._archive.async_store(month, copies)
+                # The event loop ran meanwhile.  Remove these objects, and
+                # only those that are still what was stored.
+                stored = {
+                    id(entry) for entry, copy in zip(entries, copies)
+                    if dump_entry(entry) == copy
+                }
+                self._hourly_log[:] = [
+                    entry for entry in self._hourly_log if id(entry) not in stored
+                ]
+                moved += len(stored)
+        except ArchiveError:
+            pass  # logged, and kept in ``_archive.write_error``
+        except Exception:  # noqa: BLE001 - never break the hour boundary or startup
+            _LOGGER.exception("Hourly archive: moving old hours failed; they stay in the log")
+        if moved:
+            _LOGGER.info("Hourly archive: moved %d hours out of the live log", moved)
+        self._archive_state_changed()
+        return bool(moved)
+
+    async def _async_align_log_with_archive(self) -> bool:
+        """At startup, make the live log hold what the chosen retention says.
+
+        Archive just chosen: old months move out at once.  Archive given up
+        for a number of days: the hours inside that window come back from
+        the files, which are kept.  When the live log holds more than that
+        window, the rest is archived once before it is trimmed, so that
+        changing the choice back and forth loses nothing.  Returns whether
+        the log changed.
+        """
+        if not self.hourly_archive_known:
+            return False
+        try:
+            await self._async_undo_unfinished_replacement()
+            if not self.hourly_archive_enabled:
+                return await self._async_fill_log_from_archive()
+            if names := archive_files_in_notice(self.hass, self):
+                async with self._archive.lock:
+                    await self._archive.async_recheck(names)
+            return await self._async_archive_old_months()
+        finally:
+            self._archive_state_changed()
+
+    async def _async_undo_unfinished_replacement(self) -> None:
+        """Take back a sensor replacement that the configuration never got.
+
+        The archive notes a replacement first, so a power cut can come in
+        between.  Archived hours would then belong to a sensor not in use.
+        """
+        async with self._archive.lock:
+            try:
+                edit = await self._archive.async_last_edit()
+                if (
+                    edit and edit["kind"] == EDIT_RENAME_UNIT
+                    and edit["old"] in self.energy_sensors
+                    and edit["new"] not in self.energy_sensors
+                ):
+                    await self._archive.async_add_rename(
+                        edit["new"], edit["old"], dt_util.now().isoformat()
+                    )
+            except Exception:  # noqa: BLE001 - startup goes on
+                _LOGGER.exception("Hourly archive: checking the last sensor replacement failed")
+
+    async def _async_fill_log_from_archive(self) -> bool:
+        """The live log for a number of days, after Archive was given up."""
+        window_start = hour_start_utc(dt_util.now()) - timedelta(
+            hours=self._hourly_log_max_entries
+        )
+        excess = len(self._hourly_log) - self._hourly_log_max_entries
+        if excess == 0:
+            return False
+        async with self._archive.lock:
+            if excess > 0:
+                return await self._async_move_to_archive(
+                    [e for e in self._hourly_log[:excess] if entry_month(e)]
+                )
+            archived = await self._async_read_archive(window_start)
+            if self._archive.names_uncertain:
+                # In the log their old ids would stay for good.  Tried again
+                # at the next start; the files are kept.
+                return False
+            before = len(self._hourly_log)
+            # The newest ones: a clock that is far behind would take them all.
+            self._hourly_log[:] = combine_hours(archived, self._hourly_log)[
+                -self._hourly_log_max_entries:
+            ]
+        added = len(self._hourly_log) - before
+        if added:
+            _LOGGER.info("Hourly archive: %d hours are back in the live log", added)
+        return bool(added)
+
+    async def _async_read_archive(self, start: datetime) -> dict[datetime, dict]:
+        """Archived hours from the UTC instant ``start`` on; none on failure."""
+        try:
+            archived = await self._archive.async_read(f"{start:%Y-%m}")
+        except Exception:  # noqa: BLE001 - a service still answers from the live log
+            _LOGGER.exception("Hourly archive: reading failed")
+            return {}
+        finally:
+            self._archive_state_changed()
+        archived = {instant: entry for instant, entry in archived.items() if instant >= start}
+        invalid_periods.stamp_hours(self, archived.values())
+        return archived
+
+    async def async_on_full_log(self, func, days_back: int | None = None):
+        """Call ``func()`` with archived hours in ``_hourly_log``.
+
+        The one way a service reads further back than the live log.  Whatever
+        ``func`` reaches through the coordinator sees the combined log: the
+        last ``ARCHIVE_DEFAULT_READ_DAYS`` days, as with the longest
+        retention without an archive, or more when ``days_back`` asks for it.
+
+        ``func`` must be synchronous.  The combined log is in place for that
+        one call only: nothing else runs meanwhile, so no hour is logged into
+        it and no save can write it to storage.  Work that awaits or runs in
+        an executor takes its snapshot in ``func`` and continues outside.
+
+        Without the Archive choice ``func`` is just called.
+        """
+        if not self.hourly_archive_enabled:
+            return func()
+        days = ARCHIVE_DEFAULT_READ_DAYS
+        if days_back is not None and days_back > days:
+            # Eight days of margin: the longest inertia warm-up is a week.
+            days = min(days_back, ARCHIVE_MAX_READ_DAYS) + 8
+        hours = 24 * days
+        # Locked until ``func`` is done: a sensor replaced, or a month moved,
+        # between the reading and the combining would leave a unit under two
+        # names, or hours in neither place.
+        async with self._archive.lock:
+            archived = await self._async_read_archive(
+                hour_start_utc(dt_util.now()) - timedelta(hours=hours)
+            )
+            live = self._hourly_log
+            self._hourly_log = combine_hours(archived, live)[-hours:]
+            try:
+                result = func()
+            finally:
+                self._hourly_log = live
+        if inspect.iscoroutine(result):
+            result.close()
+            raise TypeError("async_on_full_log needs a synchronous function")
+        return result
+
+    def _archive_state_changed(self) -> None:
+        """The archive was read or written; its problems may have changed."""
+        async_check_archive(self.hass, self)
 
     async def async_reset_learning_data(self):
         """Reset the learning data (correlation model) and refresh all sensors."""
@@ -932,6 +1155,74 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         self.hass.config_entries.async_update_entry(self.entry, data=new_data)
         self.async_set_updated_data(self.data)
         return {"entity_id": entity_id, **self.heat_source_for(entity_id)}
+
+    # --- Wrong meter readings (invalid_periods.py, #1166) -------------------
+
+    def refresh_invalid_periods(self) -> None:
+        """Work out what the marks for wrong readings cover, again."""
+        invalid_periods.refresh(self)
+
+    async def async_mark_invalid_period(
+        self, entity_id: str, start: datetime, end: datetime | None, note: str | None
+    ) -> dict:
+        """Mark a unit's readings as wrong, from ``start`` to ``end`` or on.
+
+        Every hour the period touches.  Raises ``ValueError`` when it makes
+        no sense.
+        """
+        known = set(self.energy_sensors)
+        for day in self._daily_history.values():
+            known.update((day or {}).get("unit_breakdown") or ())
+        if entity_id not in known:
+            raise ValueError(f"{entity_id} is not one of this instance's energy sensors")
+        first, last = invalid_periods.whole_hours(start, end)
+        self._invalid_periods = invalid_periods.with_mark(
+            self._invalid_periods, entity_id, first, last, note or None
+        )
+        return await self._async_invalid_periods_changed(entity_id)
+
+    async def async_remove_invalid_period(
+        self, entity_id: str, start: datetime | None, end: datetime | None
+    ) -> dict:
+        """Take away a unit's marks between ``start`` and ``end``, or all of them."""
+        first, last = invalid_periods.whole_hours(start, end)
+        remaining = invalid_periods.without(self._invalid_periods, entity_id, first, last)
+        if remaining == self._invalid_periods:
+            raise ValueError(f"Nothing is marked for {entity_id} in that period")
+        self._invalid_periods = remaining
+        return await self._async_invalid_periods_changed(entity_id)
+
+    async def _async_invalid_periods_changed(self, entity_id: str) -> dict:
+        self.refresh_invalid_periods()
+        async_check_open_marks(self.hass, self)
+        await self._async_save_data(force=True)
+        covers = [c for c in self._invalid_covers if c.entity_id == entity_id]
+        oldest = min((c.start for c in covers), default=None)
+
+        def count_hours() -> int:
+            return sum(unit_marked_invalid(e, entity_id) for e in self._hourly_log)
+
+        hours = 0 if oldest is None else await self.async_on_full_log(
+            count_hours, (dt_util.utcnow() - oldest).days + 1
+        )
+        share = covers[0].share if covers else None
+        return {
+            "unit": entity_id,
+            "marked_hours": hours,
+            "marked_days": sum(
+                unit_marked_invalid(day, entity_id)
+                for day in self._daily_history.values() if isinstance(day, dict)
+            ),
+            "share_of_house_percent": None if share is None else round(100 * share, 1),
+            "house_model_leaves_period_out": (
+                share is not None and share >= GLOBAL_LEARNING_MISSING_SHARE
+            ),
+            "periods": [dict(p) for p in self._invalid_periods],
+            "next_step": (
+                "What the models have already learned is unchanged. Run "
+                "retrain_from_history to learn it again; try dry_run first."
+            ),
+        }
 
     def _notify_heat_source_changes(self, changes: list) -> None:
         """One notification per run that classified a unit, once per class.
@@ -1215,6 +1506,27 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         - ``replay_from_history``: bool
         - ``solar_replay_diagnostics``: dict from ``replay_solar_nlms`` or None
         """
+        def reset() -> dict | None:
+            return self._reset_solar_learning(entity_id, replay_from_history, days_back)
+
+        # One synchronous step: no hour may be learned between the reset and
+        # the replay.
+        solar_replay_diagnostics = (
+            await self.async_on_full_log(reset, days_back) if replay_from_history else reset()
+        )
+        await self._async_save_data(force=True)
+
+        return {
+            "status": "reset",
+            "unit_entity_id": entity_id,
+            "replay_from_history": replay_from_history,
+            "solar_replay_diagnostics": solar_replay_diagnostics,
+        }
+
+    def _reset_solar_learning(
+        self, entity_id: str | None, replay_from_history: bool, days_back: int | None
+    ) -> dict | None:
+        """The reset, and the replay when asked for (returns its diagnostics)."""
         if entity_id:
             if entity_id in self._solar_coefficients_per_unit:
                 del self._solar_coefficients_per_unit[entity_id]
@@ -1326,15 +1638,7 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
                 f"Solar NLMS replay: {solar_replay_diagnostics.get('updates', 0)} updates "
                 f"over {len(entries)} entries (unit={entity_id or 'all'})"
             )
-
-        await self._async_save_data(force=True)
-
-        return {
-            "status": "reset",
-            "unit_entity_id": entity_id,
-            "replay_from_history": replay_from_history,
-            "solar_replay_diagnostics": solar_replay_diagnostics,
-        }
+        return solar_replay_diagnostics
 
     async def async_batch_fit_solar(
         self,
@@ -1375,17 +1679,20 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         Persists coefficients via the standard save path when any
         regime was updated and ``dry_run`` is ``False``.
         """
-        result = self.learning.batch_fit_solar_coefficients(
-            hourly_log=self._hourly_log,
-            solar_coefficients_per_unit=self._solar_coefficients_per_unit,
-            energy_sensors=self.energy_sensors,
-            coordinator=self,
-            entity_id_filter=entity_id,
-            unit_min_base=self._per_unit_min_base_thresholds or None,
-            screen_affected_entities=getattr(self, "_screen_affected_set", None),
-            days_back=days_back,
-            dry_run=dry_run,
-            seed_live_window=seed_live_window,
+        result = await self.async_on_full_log(
+            lambda: self.learning.batch_fit_solar_coefficients(
+                hourly_log=self._hourly_log,
+                solar_coefficients_per_unit=self._solar_coefficients_per_unit,
+                energy_sensors=self.energy_sensors,
+                coordinator=self,
+                entity_id_filter=entity_id,
+                unit_min_base=self._per_unit_min_base_thresholds or None,
+                screen_affected_entities=getattr(self, "_screen_affected_set", None),
+                days_back=days_back,
+                dry_run=dry_run,
+                seed_live_window=seed_live_window,
+            ),
+            days_back,
         )
 
         applied_any = False
@@ -1582,14 +1889,17 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
                 "skip_reason": "excluded_from_solar",
             }
 
-        analysis = self.learning.compute_implied_for_apply(
-            hourly_log=self._hourly_log,
-            entity_id=entity_id,
-            regime=regime,
-            coordinator=self,
-            unit_min_base=self._per_unit_min_base_thresholds or None,
-            screen_affected_entities=getattr(self, "_screen_affected_set", None),
-            days_back=days_back,
+        analysis = await self.async_on_full_log(
+            lambda: self.learning.compute_implied_for_apply(
+                hourly_log=self._hourly_log,
+                entity_id=entity_id,
+                regime=regime,
+                coordinator=self,
+                unit_min_base=self._per_unit_min_base_thresholds or None,
+                screen_affected_entities=getattr(self, "_screen_affected_set", None),
+                days_back=days_back,
+            ),
+            days_back,
         )
 
         before_dict = (
@@ -1969,8 +2279,100 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         self._aux_coefficients_per_unit[entity_id][temp_key][wind_bucket] = round(new_val, 3)
 
 
-    async def async_replace_sensor_source(self, old_entity_id: str, new_entity_id: str) -> bool:
-        """Replace a heating unit's energy sensor with a new one, migrating all data."""
+    async def async_replace_sensor_and_reload(self, old_entity_id: str, new_entity_id: str) -> bool:
+        """Replace an energy sensor and reload the entry; ``False`` if it was refused."""
+        if not await self.async_replace_sensor_source(old_entity_id, new_entity_id):
+            return False
+        _LOGGER.info(f"Reloading entry {self.entry.entry_id} to apply sensor replacement.")
+        await self.hass.config_entries.async_reload(self.entry.entry_id)
+        return True
+
+    def _move_unit_entities(self, old_entity_id: str, new_entity_id: str) -> None:
+        """Give the unit's own entities the unique ids of its new sensor.
+
+        They then keep their entity ids, user-set names and history.  Without this the
+        reload adds new entities, named ``..._2``, and leaves these dead.
+        """
+        old_ids = unit_unique_ids(self.entry.entry_id, old_entity_id)
+        new_ids = unit_unique_ids(self.entry.entry_id, new_entity_id)
+        targets = {old_ids[kind]: new_ids[kind] for kind in old_ids}
+        try:
+            registry = er.async_get(self.hass)
+            entities = er.async_entries_for_config_entry(registry, self.entry.entry_id)
+        except Exception:  # noqa: BLE001 — the replacement itself must go through
+            _LOGGER.warning("Could not look up the entities of %s", old_entity_id, exc_info=True)
+            return
+        for entity in entities:
+            target = targets.get(entity.unique_id)
+            if target is None:
+                continue
+            if registry.async_get_entity_id(entity.domain, DOMAIN, target):
+                # Left behind by an earlier replacement; the unit takes it over.
+                _LOGGER.debug("Leaving %s as it is: %s already exists", entity.entity_id, target)
+                continue
+            try:
+                registry.async_update_entity(entity.entity_id, new_unique_id=target)
+            except Exception:  # noqa: BLE001 — as above
+                _LOGGER.warning("Could not move %s to %s", entity.entity_id, new_entity_id, exc_info=True)
+
+    async def async_replace_sensor_source(
+        self, old_entity_id: str, new_entity_id: str, *, same_meter: bool = False
+    ) -> bool:
+        """Replace a heating unit's energy sensor with a new one, migrating all data.
+
+        ``same_meter`` is for an entity renamed in Home Assistant: the new id
+        need not have a state yet, and the meter reading carries over, so the
+        energy used since the last update is still counted.
+        """
+        replacement = self._async_replace_sensor_source(old_entity_id, new_entity_id, same_meter)
+        if self.hourly_archive_known:
+            # Finished once begun: a script that is stopped between the
+            # archive's note and the live log would leave a unit in two.
+            return await asyncio.shield(replacement)
+        return await replacement
+
+    async def _async_replace_sensor_source(
+        self, old_entity_id: str, new_entity_id: str, same_meter: bool
+    ) -> bool:
+        # The archive's note of the replacement and the live log's rename
+        # under one lock, so no month is archived between them.  Released
+        # before the refresh below, which can close an hour and archive.
+        async with self._archive.lock:
+            if not self._can_replace_sensor(old_entity_id, new_entity_id, same_meter):
+                return False
+            if self.hourly_archive_known:
+                # First: if it cannot be written nothing has changed yet.
+                try:
+                    await self._archive.async_add_rename(
+                        old_entity_id, new_entity_id, dt_util.now().isoformat()
+                    )
+                except OSError as err:
+                    _LOGGER.error(
+                        "Replace Sensor Source: '%s' is not replaced, because the "
+                        "hourly archive could not be updated: %s", old_entity_id, err,
+                    )
+                    return False
+            self._replace_sensor_in_state(old_entity_id, new_entity_id, same_meter)
+
+        # 7. Save Everything
+        await self._async_save_data(force=True)
+        _LOGGER.info("Sensor replacement and data migration completed successfully.")
+
+        # 8. Refresh to establish new baseline immediately
+        # This prevents a "zero" period or drift until the next scheduled update.
+        await self.async_refresh()
+
+        # 9. Save again to persist the new baseline established by refresh
+        # If we reload immediately after this without saving, the new baseline (in memory) is lost.
+        await self._async_save_data(force=True)
+        _LOGGER.info("New sensor baseline saved to disk.")
+
+        return True
+
+    def _can_replace_sensor(
+        self, old_entity_id: str, new_entity_id: str, same_meter: bool
+    ) -> bool:
+        """Can the replacement go ahead?  Logs why when it cannot."""
         if not old_entity_id or not new_entity_id:
              _LOGGER.error("Replace Sensor Source: Missing old or new entity ID.")
              return False
@@ -1984,10 +2386,18 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
              return False
 
         # Verify new entity exists in HA state machine
-        if not self.hass.states.get(new_entity_id):
+        if not same_meter and not self.hass.states.get(new_entity_id):
             _LOGGER.error(f"Replace Sensor Source: New entity '{new_entity_id}' does not exist in Home Assistant. Please check the entity ID.")
             return False
+        return True
 
+    def _replace_sensor_in_state(
+        self, old_entity_id: str, new_entity_id: str, same_meter: bool
+    ) -> None:
+        """Move all of a unit's state to its new sensor.
+
+        Synchronous on purpose: nothing may see the data half moved.
+        """
         _LOGGER.info(f"Replacing sensor source: '{old_entity_id}' -> '{new_entity_id}'")
 
         # 1. Update In-Memory Configuration
@@ -2089,57 +2499,28 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         # We do NOT set the new key yet. This forces the system to treat the new sensor
         # as a "Fresh Start" on the next update loop, establishing a new baseline from its current value.
         # This prevents massive spikes from Old=5000kWh and New=0kWh.
-        if old_entity_id in self._last_energy_values:
+        if same_meter:
+            _migrate_key(self._last_energy_values, old_entity_id, new_entity_id)
+        elif old_entity_id in self._last_energy_values:
             del self._last_energy_values[old_entity_id]
             _LOGGER.info(f"Removed baseline for '{old_entity_id}'. New sensor '{new_entity_id}' will initialize baseline on next update.")
 
         # 5. Migrate Hourly Log History (Preserve Statistics)
-        # Every per-unit field of an entry is renamed, not just the energy
-        # breakdowns: replays and offline fits resolve the unit's mode, its
-        # reporting, shutdown and cooldown state from the same entry, and a
-        # field left on the old id silently reads as "heating, not shut
-        # down, not in cooldown, not reporting" for the new one.
-        per_unit_maps = (
-            "unit_breakdown",
-            "unit_expected_breakdown",
-            "unit_expected_base",
-            "unit_modes",
-        )
-        per_unit_lists = (
-            "units_reporting",
-            "solar_dominant_entities",
-            "aux_cooldown_entities",
-        )
-        count_migrated = 0
         for entry in self._hourly_log:
-            for field in per_unit_maps:
-                if isinstance(entry.get(field), dict):
-                    _migrate_key(entry[field], old_entity_id, new_entity_id)
-            for field in per_unit_lists:
-                values = entry.get(field)
-                if isinstance(values, list) and old_entity_id in values:
-                    entry[field] = [
-                        new_entity_id if v == old_entity_id else v for v in values
-                    ]
+            rename_unit_in_log_entry(entry, old_entity_id, new_entity_id)
 
-            count_migrated += 1
+        # A new meter reads right: a mark without an end stops at the swap.
+        self._invalid_periods = invalid_periods.renamed(
+            self._invalid_periods, old_entity_id, new_entity_id,
+            None if same_meter else invalid_periods.hour_ceil(dt_util.now()),
+        )
+        self.refresh_invalid_periods()
 
-        _LOGGER.info(f"Migrated stats in {count_migrated} hourly log entries.")
+        _LOGGER.info(f"Migrated stats in {len(self._hourly_log)} hourly log entries.")
 
-        # 6. Save Everything
-        await self._async_save_data(force=True)
-        _LOGGER.info("Sensor replacement and data migration completed successfully.")
-
-        # 7. Refresh to establish new baseline immediately
-        # This prevents a "zero" period or drift until the next scheduled update.
-        await self.async_refresh()
-
-        # 8. Save again to persist the new baseline established by refresh
-        # If we reload immediately after this without saving, the new baseline (in memory) is lost.
-        await self._async_save_data(force=True)
-        _LOGGER.info("New sensor baseline saved to disk.")
-
-        return True
+        # 6. The unit's own entities.  Last of the changes, so a registry
+        # failure cannot leave the data above half moved.
+        self._move_unit_entities(old_entity_id, new_entity_id)
 
     async def async_backup_data(self, file_path: str):
         """Backup full system state to JSON file."""
@@ -2705,19 +3086,35 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
 
         return current_prediction_rate
 
-    def _get_partial_log_for_current_hour(self) -> dict | None:
-        """Retrieve partial log entry for the current hour if it exists (e.g. pre-restart data)."""
-        if not self._hourly_log:
-            return None
+    @property
+    def has_guest_units(self) -> bool:
+        """Is any energy sensor in a guest mode right now?"""
+        return any(self.get_unit_mode(eid) in GUEST_MODES for eid in self.energy_sensors)
 
-        # Compared on the hour's start instant: during the repeated DST
-        # fall-back hour the previous entry has the same date and hour
-        # number, yet belongs to the hour before.
-        last_entry = self._hourly_log[-1]
-        if log_entry_instant(last_entry) == hour_start_utc(dt_util.now()):
-            return last_entry
+    def _guest_share_kwh(
+        self, unit_kwh: dict, house_kwh: float, hour: datetime, temp_key: str | None
+    ) -> float:
+        """The guest units' part of ``house_kwh``, the house's expected energy.
 
-        return None
+        ``unit_kwh`` is what each unit's own model expects in the clock hour
+        holding ``hour``.  A guest unit counts only as far as the house model
+        contains it (``helpers.guest_model_weight``).
+        """
+        hour_start = hour_start_utc(hour)
+        if self._guest_weights[0] != hour_start:
+            self._guest_weights = (hour_start, {})
+        weights = self._guest_weights[1]
+        share = 0.0
+        for entity_id, kwh in unit_kwh.items():
+            if self.get_unit_mode(entity_id) not in GUEST_MODES:
+                continue
+            key = (entity_id, temp_key)
+            if key not in weights:
+                weights[key] = guest_model_weight(
+                    self._hourly_log, entity_id, temp_key, hour_start
+                )
+            share += weights[key] * kwh
+        return min(share, house_kwh)
 
     def _close_hour_gap(
         self,
@@ -2922,6 +3319,7 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         gross_past_sum = 0.0
         has_past_aux = False
         solar_today_sum = 0.0
+        guest_expected_past = guest_plan_past = 0.0
         today_date_str = current_time.date().isoformat()
 
         for entry in reversed(self._hourly_log):
@@ -2930,6 +3328,9 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
                  forecasted_past_sum += entry.get("forecasted_kwh") or entry.get("expected_kwh") or 0.0
                  gross_past_sum += entry.get("forecasted_kwh_gross") or entry.get("forecasted_kwh") or entry.get("expected_kwh") or 0.0
                  solar_today_sum += self.hourly_solar_impact_kwh(entry)
+                 guest_expected = entry.get("guest_expected_kwh") or 0.0
+                 guest_expected_past += guest_expected
+                 guest_plan_past += entry.get("guest_forecast_kwh", guest_expected)
                  if entry.get("auxiliary_active", False):
                      has_past_aux = True
              else:
@@ -2953,8 +3354,26 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         )
 
         # Fallback: If no reference forecast, use live model (best guess)
+        plan_units = current_hour_unit_breakdown
         if current_hour_plan_rate == 0.0 and current_prediction_rate > 0.0:
             current_hour_plan_rate = current_prediction_rate
+            plan_units = self.data.get("current_unit_breakdown", {})
+
+        # The guest units' part of the expected energy: so far today, and in
+        # the current hour's plan.  Held out of every deviation below, with
+        # what they used (accumulated_guest_impact_kwh, updated just before
+        # this method call).
+        calc_temp = self.data.get("current_calc_temp")
+        temp_key = str(int(round(calc_temp))) if calc_temp is not None else None
+        guest_today = self.data.get("accumulated_guest_impact_kwh", 0.0)
+        guest_expected_today = guest_expected_past + self._guest_share_kwh(
+            self._collector.expected_per_unit, expected_hour_so_far, current_time, temp_key
+        )
+        self.data["accumulated_guest_expected_kwh"] = round(guest_expected_today, 3)
+        guest_plan_hour = self._guest_share_kwh(
+            {eid: stats.get("net_kwh", 0.0) for eid, stats in plan_units.items()},
+            current_hour_plan_rate, current_time, temp_key,
+        )
 
         # Calculate Daily Budget (The Plan)
         # = Locked Past + Stable Current Forecast (Reference) + Live Future Forecast
@@ -3001,14 +3420,18 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         self.data["thermodynamic_projection_kwh"] = round(thermodynamic_projection, 2)
 
         # Calculate Thermodynamic Deviation
-        # actual_today vs expected_today_total (Actual So Far vs Model So Far)
+        # actual_today vs expected_today_total (Actual So Far vs Model So Far),
+        # both without guests
         # Note: Future components cancel out when projecting End of Day.
         actual_today = self._accumulated_energy_today
-        thermo_deviation = actual_today - expected_today_total
+        thermo_deviation = (actual_today - guest_today) - (
+            expected_today_total - guest_expected_today
+        )
         self.data["thermodynamic_deviation_kwh"] = round(thermo_deviation, 2)
 
-        if thermodynamic_projection > ENERGY_GUARD_THRESHOLD:
-            self.data["thermodynamic_deviation_pct"] = round((thermo_deviation / thermodynamic_projection) * 100, 1)
+        house_projection = thermodynamic_projection - guest_expected_today
+        if house_projection > ENERGY_GUARD_THRESHOLD:
+            self.data["thermodynamic_deviation_pct"] = round((thermo_deviation / house_projection) * 100, 1)
         else:
             self.data["thermodynamic_deviation_pct"] = 0.0
 
@@ -3031,13 +3454,29 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
 
         # We need actuals specifically for THIS hour to subtract from the hourly plan.
         actual_this_hour = self._collector.energy_hour
+        guest_this_hour = sum(
+            kwh for eid, kwh in self._hourly_delta_per_unit.items()
+            if self.get_unit_mode(eid) in GUEST_MODES
+        )
 
-        # Smart Merge: Check for partial log data (pre-restart)
-        partial_log = self._get_partial_log_for_current_hour()
-        if partial_log:
-            actual_this_hour += partial_log.get("actual_kwh", 0.0)
+        # Guest use does not spend the house's plan, nor the other way round:
+        # each has its own remainder.  A guest unit the plan does not contain
+        # has none and comes on top.
+        guest_remaining = max(0.0, guest_plan_hour - guest_this_hour)
 
-        remaining_current_hour = max(0.0, current_hour_plan_rate - actual_this_hour)
+        def remaining_hour(plan: float, used: float) -> float:
+            house = max(0.0, (plan - guest_plan_hour) - (used - guest_this_hour))
+            return house + guest_remaining
+
+        # Guest use's part of (Forecast Today - plan), net and gross alike;
+        # _update_deviation_stats takes it out.  The gross plan loses the same
+        # net share: the aux saving of a guest unit is in the aux impact on
+        # the actual side, so it has to stay in the plan.
+        self.data["guest_projected_deviation_kwh"] = round(
+            guest_today + guest_remaining - guest_plan_past - guest_plan_hour, 3
+        )
+
+        remaining_current_hour = remaining_hour(current_hour_plan_rate, actual_this_hour)
 
         forecast_today_val = (
             self._accumulated_energy_today  # Includes actual_this_hour
@@ -3085,14 +3524,9 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
 
         # 4. Gross Remaining Current Hour
         # gross_actual_this_hour = net_actual_hour + aux_actual_hour
-        # Note: We must include partial logs if any
         gross_actual_this_hour = self._collector.energy_hour + self._collector.aux_impact_hour
 
-        if partial_log:
-             gross_actual_this_hour += partial_log.get("actual_kwh", 0.0)
-             gross_actual_this_hour += partial_log.get("aux_impact_kwh", 0.0)
-
-        remaining_gross_current = max(0.0, current_hour_gross_rate - gross_actual_this_hour)
+        remaining_gross_current = remaining_hour(current_hour_gross_rate, gross_actual_this_hour)
 
         forecast_gross_val = (
             gross_actuals_so_far
@@ -3219,7 +3653,11 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         denominator = midnight if midnight > ENERGY_GUARD_THRESHOLD else predicted_gross
 
         if denominator > ENERGY_GUARD_THRESHOLD:
-             diff = forecast_today_gross - predicted_gross
+             # Both sides without guests.
+             diff = (
+                 forecast_today_gross - predicted_gross
+                 - self.data.get("guest_projected_deviation_kwh", 0.0)
+             )
              deviation = (diff / denominator) * 100
              self.data[ATTR_DEVIATION] = round(deviation, 1)
         else:
@@ -3235,8 +3673,13 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         weather_dev_data = self.data.get("plan_revision_impact", {})
         weather_impact_kwh = weather_dev_data.get("estimated_impact_kwh", 0.0)
 
-        actual_kwh = self.data.get(ATTR_ENERGY_TODAY, 0.0)
-        expected_kwh = self.data.get(ATTR_EXPECTED_TODAY, 0.0)
+        # Without guests, like the deviation above.
+        actual_kwh = self.data.get(ATTR_ENERGY_TODAY, 0.0) - self.data.get(
+            "accumulated_guest_impact_kwh", 0.0
+        )
+        expected_kwh = self.data.get(ATTR_EXPECTED_TODAY, 0.0) - self.data.get(
+            "accumulated_guest_expected_kwh", 0.0
+        )
         current_deviation_kwh = actual_kwh - expected_kwh
         weather_adjusted_kwh = current_deviation_kwh + weather_impact_kwh
 
@@ -3730,7 +4173,8 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         accumulated_aux += self._collector.aux_impact_hour
 
         # Live Guest Impact
-        # Guest units are not tracked in expected - their full consumption is the impact
+        # Everything a guest unit used is the impact; what the model expected of
+        # it is kept apart (accumulated_guest_expected_kwh).
         live_guest_impact = 0.0
         for entity_id, actual_kwh in self._hourly_delta_per_unit.items():
             unit_mode = self.get_unit_mode(entity_id)
@@ -3804,7 +4248,7 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         cooling requests pass through unchanged.
         """
         unit_data = self._correlation_data_per_unit.get(entity_id, {})
-        if self.get_unit_mode(entity_id) == MODE_COOLING:
+        if self.get_unit_mode(entity_id) in (MODE_COOLING, MODE_GUEST_COOLING):
             wind_bucket = COOLING_WIND_BUCKET
         return self.statistics._get_prediction_from_model(
             unit_data, temp_key, wind_bucket, actual_temp, self.balance_point
@@ -3822,22 +4266,6 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
 
         return self.statistics._get_prediction_from_model(
             self._aux_coefficients, temp_key, wind_bucket, actual_temp, self.balance_point, apply_scaling=False
-        )
-
-    def _get_aux_impact_kw_per_unit(self, entity_id: str, temp_key: str, wind_bucket: str = "normal", actual_temp: float = 0.0) -> float | None:
-        """Get the Aux Impact (kW reduction) for a given unit, temp key, and wind bucket."""
-        unit_data = self._aux_coefficients_per_unit.get(entity_id, {})
-        if not unit_data:
-            return None
-
-        if actual_temp == 0.0:
-            try:
-                actual_temp = float(temp_key)
-            except ValueError:
-                actual_temp = self.balance_point # A safe default if temp_key is invalid
-
-        return self.statistics._get_prediction_from_model(
-            unit_data, temp_key, wind_bucket, actual_temp, self.balance_point, apply_scaling=False
         )
 
     def _get_unit_observation_count(
@@ -3866,7 +4294,7 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         unit (#xxx).
         """
         effective_mode = mode if mode is not None else self.get_unit_mode(entity_id)
-        if effective_mode == MODE_COOLING:
+        if effective_mode in (MODE_COOLING, MODE_GUEST_COOLING):
             wind_bucket = COOLING_WIND_BUCKET
         if entity_id in self._observation_counts:
             if temp_key in self._observation_counts[entity_id]:
@@ -3909,8 +4337,11 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         """Handle the compare_periods service call."""
         _LOGGER.info(f"Comparing periods: {p1_start}-{p1_end} vs {p2_start}-{p2_end}")
 
-        comparison_data = self.statistics.compare_periods(
-            p1_start, p1_end, p2_start, p2_end
+        # Hours older than the live log hold the unit modes; without them the
+        # model has to guess from the temperature.
+        comparison_data = await self.async_on_full_log(
+            lambda: self.statistics.compare_periods(p1_start, p1_end, p2_start, p2_end),
+            days_back=(dt_util.now().date() - min(p1_start, p2_start)).days + 1,
         )
 
         self.data["last_comparison"] = comparison_data
@@ -3919,10 +4350,6 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         self.async_set_updated_data(self.data)
 
     # --- Data Contract Factory Methods (Issue #775) ---
-
-    def _build_hourly_observation(self, *args, **kwargs):
-        """Delegates to :class:`hourly_processor.HourlyProcessor`."""
-        return self._hourly_processor.build_observation(*args, **kwargs)
 
     @property
     def model(self) -> "ModelState":
@@ -4012,17 +4439,9 @@ class HeatingDataCoordinator(DataUpdateCoordinator):
         """Delegates to :class:`daily_processor.DailyProcessor`."""
         return self._daily_processor.backfill_from_hourly(*args, **kwargs)
 
-    async def _fetch_mpc_buffer_and_cop(self, *args, **kwargs):
-        """Delegates to :class:`daily_processor.DailyProcessor`."""
-        return await self._daily_processor.fetch_mpc_buffer_and_cop(*args, **kwargs)
-
     async def _maybe_snapshot_track_c(self, *args, **kwargs):
         """Delegates to :class:`daily_processor.DailyProcessor`."""
         return await self._daily_processor.maybe_snapshot_track_c(*args, **kwargs)
-
-    async def _run_track_c_midnight_sync(self, *args, **kwargs):
-        """Delegates to :class:`daily_processor.DailyProcessor`."""
-        return await self._daily_processor.run_track_c_midnight_sync(*args, **kwargs)
 
     def _apply_strategies_to_global_model(self, *args, **kwargs):
         """Delegates to :class:`daily_processor.DailyProcessor`."""

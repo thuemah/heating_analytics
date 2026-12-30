@@ -5,8 +5,6 @@ from custom_components.heating_analytics.statistics import StatisticsManager
 from custom_components.heating_analytics.coordinator import HeatingDataCoordinator
 
 class MockSolarCalculator:
-    def apply_correction(self, value, impact, temp):
-        return value
     def calculate_unit_coefficient(self, entity_id, temp_key):
         return {"s": 0.1, "e": 0.0, "w": 0.0}
     def calculate_unit_solar_impact(self, factor, coeff):

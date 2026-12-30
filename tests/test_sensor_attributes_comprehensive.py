@@ -32,7 +32,6 @@ async def test_correlation_data_sensor_attributes(hass: HomeAssistant, mock_coor
 
     # Normal: -5 -> 2.0, 0 -> 1.0, 10 -> 0.5. (kWh/day = val * 24)
     # -5 -> 48.0, 0 -> 24.0, 10 -> 12.0
-    import json
     normal_x = json.loads(attrs["normal_x"])
     normal_y = json.loads(attrs["normal_y"])
 

@@ -7,7 +7,6 @@ import math
 from datetime import datetime, timedelta, date, timezone
 
 from homeassistant.util import dt as dt_util
-from homeassistant.const import UnitOfSpeed
 from homeassistant.exceptions import HomeAssistantError
 
 from .helpers import convert_speed_to_ms, get_last_year_iso_date
@@ -23,7 +22,6 @@ from .const import (
     ATTR_MIDNIGHT_FORECAST,
     ATTR_MIDNIGHT_UNIT_ESTIMATES,
     ATTR_MIDNIGHT_UNIT_MODES,
-    ATTR_FORECAST_UNCERTAINTY,
     DEFAULT_UNCERTAINTY_P50,
     DEFAULT_UNCERTAINTY_P95,
     ATTR_DAILY_FORECAST,
@@ -80,7 +78,6 @@ class ForecastManager:
         # Cached Data for Week Projection
         self._cached_long_term_hourly = [] # List of hourly forecast dicts (OpenMeteo style)
         self._cached_long_term_daily = [] # List of daily forecast dicts (Met.no style)
-        self._cached_long_term_date = None
 
         # Performance Cache (Optimized Access)
         self._cached_hourly_by_date = {} # { "YYYY-MM-DD": [items] }
@@ -244,7 +241,6 @@ class ForecastManager:
                     _LOGGER.debug(f"Live Forecast updated at {now.strftime('%H:%M')}")
 
                 self._cached_long_term_hourly = b_hourly
-                self._cached_long_term_date = today_str
                 self._rebuild_optimized_cache(b_hourly)
 
             if b_daily:
@@ -836,13 +832,6 @@ class ForecastManager:
 
         return predicted_kwh, unit_breakdown
 
-    def get_reference_plan_for_hour(self, target_dt: datetime, ignore_aux: bool = False) -> tuple[float, dict]:
-        """Calculate the planned energy for a specific hour using the reference forecast.
-
-        DEPRECATED: Use get_plan_for_hour(source='reference') instead.
-        """
-        return self.get_plan_for_hour(target_dt, source='reference', ignore_aux=ignore_aux)
-
     def _merge_and_fill_forecast(
         self,
         start_time: datetime,
@@ -1152,7 +1141,7 @@ class ForecastManager:
         # ``solar_heating_wasted_kwh = 0`` / ``carryover_release_kwh = 0``,
         # so this loop becomes a natural no-op (decay × 0 = 0).  Matches
         # the live-path semantic where carryover charging is paused
-        # under the flag.  See CLAUDE.md > Solar Model > 4D shadow
+        # under the flag.  See .claude/rules/solar-model.md > 4D shadow
         # learner and #978.
         local_carryover = carryover_now
         current_offset = 0
@@ -1280,7 +1269,6 @@ class ForecastManager:
             effective_wind = 0.0
         else:
             effective_wind = self.coordinator._calculate_effective_wind(w_speed_ms, w_gust_ms)
-        wind_bucket = self.coordinator._get_wind_bucket(effective_wind)
 
         # Cloud
         condition = item.get("condition")
@@ -1289,9 +1277,6 @@ class ForecastManager:
             forecast_cloud = float(item.get("cloud_coverage"))
         elif condition and condition in CLOUD_COVERAGE_MAP:
             forecast_cloud = float(CLOUD_COVERAGE_MAP[condition])
-
-        # Use Inertia Value for Prediction Key
-        temp_key = str(int(round(inertia_val)))
 
         # Determine Solar Factor
         potential_factor = 0.0
@@ -1485,8 +1470,6 @@ class ForecastManager:
                 wind_gust_ms = None
 
         effective_wind = self.coordinator._calculate_effective_wind(wind_speed_ms, wind_gust_ms)
-        wind_bucket = self.coordinator._get_wind_bucket(effective_wind)
-        temp_key = str(int(round(avg_temp)))
 
         # Determine Daily Solar Factor and Vector
         s_factor = 0.0

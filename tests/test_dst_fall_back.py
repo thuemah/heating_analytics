@@ -217,21 +217,6 @@ class TestLastHourStartPersistence:
         assert _parse_hour_start(value) is None
 
 
-def test_partial_log_does_not_match_the_hour_before_the_repeat():
-    hours = _local_hours(FALL_BACK)
-    coord = MagicMock()
-    coord._hourly_log = [_entry(hours[2])]  # 02:00+02:00, already closed
-    # Built through UTC: ``aware + timedelta`` resets ``fold`` to 0, so
-    # ``hours[3] + 20 min`` would land back in the first pass.
-    repeated = (hours[3].astimezone(timezone.utc) + timedelta(minutes=20)).astimezone(OSLO)
-    assert repeated.isoformat() == "2026-10-25T02:20:00+01:00"
-    with patch("custom_components.heating_analytics.coordinator.dt_util.now", return_value=repeated):
-        assert HeatingDataCoordinator._get_partial_log_for_current_hour(coord) is None
-    same = (hours[2].astimezone(timezone.utc) + timedelta(minutes=20)).astimezone(OSLO)
-    with patch("custom_components.heating_analytics.coordinator.dt_util.now", return_value=same):
-        assert HeatingDataCoordinator._get_partial_log_for_current_hour(coord) is coord._hourly_log[-1]
-
-
 # ---------------------------------------------------------------------------
 # Consumers that folded entries by local hour
 # ---------------------------------------------------------------------------

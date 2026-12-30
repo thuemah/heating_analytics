@@ -24,6 +24,9 @@ sys.modules["homeassistant.helpers.entity_platform"] = MagicMock()
 sys.modules["homeassistant.helpers.storage"] = MagicMock()
 sys.modules["homeassistant.util"] = MagicMock()
 
+# A no-op decorator; as a MagicMock it would replace what it decorates.
+sys.modules["homeassistant.core"].callback = lambda func: func
+
 # Mock specific submodules that might be imported directly
 sys.modules["homeassistant.const"] = MagicMock()
 
@@ -114,6 +117,11 @@ class MockCoordinatorEntity(MockEntityMixin):
 mock_coord_module = MagicMock()
 mock_coord_module.DataUpdateCoordinator = MockDataUpdateCoordinator
 mock_coord_module.CoordinatorEntity = MockCoordinatorEntity
+
+class MockUpdateFailed(MockHomeAssistantError):
+    pass
+
+mock_coord_module.UpdateFailed = MockUpdateFailed
 sys.modules["homeassistant.helpers.update_coordinator"] = mock_coord_module
 
 class MockEntity(MockEntityMixin):
@@ -134,7 +142,9 @@ sys.modules["homeassistant.components.repairs"] = MagicMock()
 class MockRepairsFlow:
     def __init__(self, *args, **kwargs):
         self.hass = MagicMock()
+        self.issue_id = None
         self.async_show_form = MagicMock(return_value={"type": "form"})
+        self.async_show_menu = MagicMock(return_value={"type": "menu"})
         self.async_create_entry = MagicMock(return_value={"type": "create_entry"})
         self.async_abort = MagicMock(
             side_effect=lambda reason=None, **kw: {
@@ -149,6 +159,7 @@ sys.modules["homeassistant.components.repairs"].RepairsFlow = MockRepairsFlow
 # register it explicitly so ``import homeassistant.helpers.issue_registry``
 # works too, and so tests can patch a stable object.
 sys.modules["homeassistant.helpers.issue_registry"] = MagicMock()
+sys.modules["homeassistant.helpers.start"] = MagicMock()
 sys.modules["homeassistant.helpers"].issue_registry = sys.modules[
     "homeassistant.helpers.issue_registry"
 ]
@@ -289,6 +300,7 @@ def mock_coordinator(mock_entry):
     mock._unit_modes = {}
     mock._last_batch_fit_per_unit = {}
     mock._heat_source_state = {"last_run": None, "units": {}}
+    mock._invalid_periods = []
     mock.heat_source_user_types = {}
     mock._tobit_sufficient_stats = {}
     mock._experimental_tobit_live_learner = False
@@ -341,21 +353,6 @@ def mock_coordinator(mock_entry):
         return unit_coeffs.get(regime, {"s": 0.35, "e": 0.35, "w": 0.35} if regime == "heating" else {"s": 0.4, "e": 0.4, "w": 0.4})
 
     mock.solar.calculate_unit_coefficient.side_effect = mock_unit_coeff
-
-    def mock_apply_correction(base, impact, mode_or_temp):
-        from custom_components.heating_analytics.const import MODE_HEATING, MODE_COOLING
-        if isinstance(mode_or_temp, (int, float)):
-            mode = MODE_HEATING if mode_or_temp < mock.balance_point else MODE_COOLING
-        else:
-            mode = mode_or_temp
-        
-        if mode == MODE_HEATING:
-            return max(0.0, base - impact)
-        if mode == MODE_COOLING:
-            return base + impact
-        return base
-        
-    mock.solar.apply_correction.side_effect = mock_apply_correction
 
     def mock_calculate_saturation(net_after_aux, solar, mode):
         """Mirror solar.calculate_saturation's mode dispatch for fallback

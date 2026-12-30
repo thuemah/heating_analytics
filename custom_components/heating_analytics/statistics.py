@@ -16,12 +16,14 @@ from .helpers import (
     daily_tdd_at_balance_point,
     finite_float,
     hour_start_utc,
+    house_marked_invalid,
     local_day_hours,
     log_entry_instant,
     vector_slot_hours,
     weighted_inertia,
 )
 from .explanation import WeatherImpactAnalyzer, ExplanationFormatter
+from .inertia_memory import measure_second_memory
 from .learning import _solar_coeff_regime
 from .solar import SolarCalculator
 from .const import (
@@ -43,11 +45,9 @@ from .const import (
     ATTR_EFFICIENCY_YESTERDAY,
     ATTR_EFFICIENCY_LAST_7D,
     ATTR_EFFICIENCY_LAST_30D,
-    ATTR_EFFICIENCY_FORECAST_TODAY,
     ATTR_POTENTIAL_SAVINGS,
     ATTR_SOLAR_IMPACT,
     ATTR_ENERGY_TODAY,
-    ATTR_PREDICTED,
     ATTR_SOLAR_PREDICTED,
     ATTR_TDD_SO_FAR,
     ATTR_SOLAR_FACTOR,
@@ -60,6 +60,7 @@ from .const import (
     MODE_OFF,
     MODE_GUEST_HEATING,
     MODE_GUEST_COOLING,
+    GUEST_MODES,
     TDD_STABILITY_THRESHOLD,
     TYPICAL_DAY_TEMP_TOLERANCE,
     TYPICAL_DAY_WIND_TOLERANCE,
@@ -70,6 +71,8 @@ from .const import (
     DEVIATION_TOLERANCE_NEW,
     DEVIATION_TOLERANCE_MATURE,
     DEVIATION_MATURITY_COUNT,
+    DEVIATION_FLAG_RAISE_MINUTES,
+    DEVIATION_FLAG_CLEAR_RATIO,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -206,6 +209,9 @@ class StatisticsManager:
         """Initialize with reference to coordinator."""
         self.coordinator = coordinator
         self._daily_savings_cache = {}
+        # {entity_id: {"above", "since", "flagged"}}, see _update_unusual_flag.
+        # In memory only: after a restart a flag has to earn its way back.
+        self._unusual_flags: dict[str, dict] = {}
 
     def _resolve_entity_net(
         self,
@@ -217,11 +223,11 @@ class StatisticsManager:
     ) -> tuple[float, float, float, float, float, float]:
         """Apply aux subtraction and solar saturation per entity (#996).
 
-        Single source of truth for the per-entity pass-2 logic. Three
-        consumers — ``calculate_total_power`` (3D), ``calculate_total_power_4d``,
-        and ``_calculate_fallback_projection`` (cold-start / post-reset
-        path) — previously duplicated this block, and the fallback variant
-        had drifted on three points (no aux subtraction, MODE_OFF returned
+        Single source of truth for the per-entity pass-2 logic. The 3D and
+        4D pipelines (via ``_finalize_total_power``) and
+        ``_calculate_fallback_projection`` (cold-start / post-reset path)
+        previously duplicated this block, and the fallback variant had
+        drifted on three points (no aux subtraction, MODE_OFF returned
         ``base`` instead of 0, used legacy ``apply_correction`` instead of
         mode-aware ``calculate_saturation``).
 
@@ -244,6 +250,327 @@ class StatisticsManager:
             net_after_aux, solar_kwh, mode
         )
         return applied_aux, overflow_aux, net_after_aux, solar_applied, solar_wasted, net_final
+
+    def _finalize_total_power(
+        self,
+        raw_unit_data: dict[str, dict],
+        *,
+        global_base: float,
+        global_aux_reduction: float,
+        unit_sum_base: float,
+        carryover_state: float,
+        detailed: bool,
+    ) -> dict:
+        """Turn pass-1 predictions into the total-power result (pass 2).
+
+        Shared by ``_calculate_total_power_3d`` and
+        ``calculate_total_power_4d``.  The pipelines differ in how pass 1
+        computes each unit's ``solar``; everything after it — aux clamping,
+        solar saturation, partitioning, anchor allocation, orphaned aux,
+        ``unspecified_kwh`` and rounding — is the same accounting and lives
+        only here.
+
+        Args:
+            raw_unit_data: ``{entity_id: {"base", "raw_aux", "solar",
+                "mode", "affected"}}`` from pass 1, in ``energy_sensors``
+                order (the summation order).
+            global_base: Global model base prediction (the anchor).
+            global_aux_reduction: Global (or known) aux reduction; > 0 only
+                while aux is in effect.
+            unit_sum_base: Σ per-unit base, as summed in pass 1.
+            carryover_state: Saturation carry-over reservoir to release
+                from (#896).  A 3D-only intervention: 4D passes 0.0, which
+                releases nothing.
+            detailed: When False, ``unit_breakdown`` is empty.
+
+        Returns:
+            The result dict documented on ``_calculate_total_power_3d``.
+        """
+        unit_sum_net = 0.0
+        unit_sum_aux_final = 0.0
+        unit_sum_solar_final = 0.0  # This now tracks APPLIED solar
+        unit_sum_solar_wasted = 0.0  # This tracks WASTED solar
+        unassigned_aux_savings = 0.0
+        unit_breakdown = {}
+
+        # 3. Global Solar Adjustment (Respect Heating vs Cooling contributions)
+        # Re-calculate global solar effect using the APPLIED (saturated) values to ensure consistency
+        sum_applied_heating = 0.0
+        sum_applied_cooling = 0.0
+        # Per-(scope, mode) partition accumulators for the SOLAR aggregate
+        # clamp (#992 commit 1).  The legacy ``max(0, global_net_after_aux
+        # + global_solar_effect)`` clamp absorbed base demand from
+        # out-of-scope entities (cellars, DHW, parasitic loads) when
+        # in-scope heating units saturated, and let heating-side solar
+        # reduction cancel cooling-side base on mixed-mode hours.  We
+        # rebuild the post-aux/post-solar total from explicit partitions:
+        #   heating-in-solar-scope: clamped at 0 per partition (solar
+        #     can only reduce in-scope heating demand)
+        #   cooling-in-solar-scope: additive (cooling solar increases
+        #     demand)
+        #   not-in-solar-scope: base passes through (OFF/DHW/unknown
+        #     mode AND entities outside solar_affected_entities)
+        # Partition base uses ``net_after_aux = base − applied_aux``; the
+        # global aux reduction is clamped to its scope separately, in
+        # ``allocate_anchor_partitions``.
+        scope_set = getattr(self.coordinator, "_solar_affected_set", None)
+        if scope_set is None:
+            # Legacy default: all energy_sensors are solar-affected.
+            scope_set = frozenset(self.coordinator.energy_sensors)
+        base_heating_in_scope = 0.0
+        base_cooling_in_scope = 0.0
+        base_not_in_scope = 0.0
+        # Σ base over aux-affected entities — what the scoped aux clamp on
+        # the global anchor is derived from (#1035).
+        sum_base_aux_affected = 0.0
+        # Heating-only wasted (#896).  Cooling-mode saturation returns
+        # wasted=0 today (see solar.calculate_saturation), so summing
+        # only on the heating branch is structurally equivalent to the
+        # total wasted aggregate; exposing it as its own field makes
+        # the contract explicit at downstream call sites (battery EMA
+        # in hourly_processor, feedback-sweep replay in diagnose_solar)
+        # and insulates them from any future change that lets cooling
+        # produce non-zero wasted.
+        sum_wasted_heating = 0.0
+        heating_unit_sum_net = 0.0
+        cooling_unit_sum_net = 0.0
+        # Strictly-heating-mode net for carryover release (#896 follow-up).
+        # ``heating_unit_sum_net`` accumulates in the non-cooling
+        # branch which also catches DHW (no explicit case in
+        # ``solar.calculate_saturation`` → falls through to "unknown
+        # mode" with ``final_net = net_demand``).  Using
+        # ``heating_unit_sum_net`` as the release cap would let an
+        # all-DHW install pull release out of global net while the
+        # per-unit distribution loop (gated to MODE_HEATING /
+        # MODE_GUEST_HEATING) skips every unit — global net drops but
+        # ``unit_breakdown`` sum doesn't, breaking the
+        # ``unspecified_kwh`` accounting invariant.  This accumulator
+        # is built only from heating-regime units, matching the
+        # release distribution loop's filter exactly.
+        heating_only_unit_sum_net = 0.0
+
+        for entity_id, data in raw_unit_data.items():
+            # Per-entity pass-2 via _resolve_entity_net (#996) — single
+            # source of truth shared with _calculate_fallback_projection.
+            # Track A vs Track B discrepancies still surface as
+            # 'orphaned_aux_savings' (positive overflow) downstream.
+            applied_aux, overflow_aux, net_after_aux, solar_applied, solar_wasted, net_final = (
+                self._resolve_entity_net(
+                    base_kwh=data["base"],
+                    raw_aux_kwh=data["raw_aux"],
+                    aux_affected=data["affected"],
+                    solar_kwh=data["solar"],
+                    mode=data["mode"],
+                )
+            )
+            if overflow_aux > 0:
+                unassigned_aux_savings += overflow_aux
+
+            if data["affected"]:
+                sum_base_aux_affected += data["base"]
+
+            # Store Breakdown (Only if detailed)
+            if detailed:
+                unit_breakdown[entity_id] = {
+                    "net_kwh": round(net_final, 3),
+                    "base_kwh": round(data["base"], 3),
+                    "aux_reduction_kwh": round(applied_aux, 3),
+                    "raw_aux_kwh": round(data["raw_aux"] if data["affected"] else 0.0, 3),
+                    "overflow_kwh": round(overflow_aux, 3),
+                    "clamped": overflow_aux > 0.001,
+                    "solar_reduction_kwh": round(solar_applied, 3),  # Changed from Potential to Applied
+                    "raw_solar_kwh": round(data["solar"], 3),        # New: Potential
+                    "solar_wasted_kwh": round(solar_wasted, 3)       # New: Wasted
+                }
+
+            # Accumulate Global Stats
+            # Optimization: Calculate these here to avoid iterating unit_breakdown later
+            # This also fixes a bug where detailed=False resulted in 0 solar effect
+            # Partition for the per-(scope, mode) solar clamp (#992 c1).
+            in_solar_scope = entity_id in scope_set
+            if data["mode"] in (MODE_COOLING, MODE_GUEST_COOLING):
+                sum_applied_cooling += solar_applied
+                cooling_unit_sum_net += net_final
+                if in_solar_scope:
+                    base_cooling_in_scope += net_after_aux
+                else:
+                    base_not_in_scope += net_after_aux
+            else:
+                # Heating regimes (MODE_HEATING / MODE_GUEST_HEATING)
+                # AND fall-through modes (OFF / DHW / unknown — whose
+                # ``calculate_saturation`` returns ``solar_applied = 0``
+                # so the global solar effect aggregate is unchanged).
+                sum_applied_heating += solar_applied
+                heating_unit_sum_net += net_final
+                if data["mode"] in (MODE_HEATING, MODE_GUEST_HEATING):
+                    # Heating-only wasted (#896).  Gate on heating modes
+                    # explicitly so OFF/DHW don't contaminate the
+                    # heating-only release accumulator.
+                    sum_wasted_heating += solar_wasted
+                    heating_only_unit_sum_net += net_final
+                    # Solar-partition base for #992 commit 1.  Out-of-
+                    # scope heating units (cellars, parasitic loads
+                    # excluded from solar_affected_entities) flow into
+                    # the not-in-scope partition so the per-(scope, mode)
+                    # solar clamp doesn't absorb their base.
+                    if in_solar_scope:
+                        base_heating_in_scope += net_after_aux
+                    else:
+                        base_not_in_scope += net_after_aux
+                else:
+                    # DHW / unknown — solar has no effect (``solar_applied =
+                    # 0`` from the fall-through branch of
+                    # ``calculate_saturation``) but the entity is still
+                    # consuming, so its base passes through to the
+                    # not-in-scope partition.  MODE_OFF is excluded here
+                    # because ``calculate_saturation(MODE_OFF)`` overrides
+                    # ``final_net`` to 0 (the entity is commanded off, so
+                    # we predict no consumption) — adding its base to the
+                    # partition would inflate ``total_kwh`` beyond the
+                    # per-entity sum and surface as ``unspecified_kwh``.
+                    if data["mode"] != MODE_OFF:
+                        base_not_in_scope += net_after_aux
+
+            unit_sum_net += net_final
+            unit_sum_aux_final += applied_aux
+            unit_sum_solar_final += solar_applied
+            unit_sum_solar_wasted += solar_wasted
+
+        # Check for unassigned global savings (orphaned or overflow not captured by units)
+        # This handles the case where Global Model predicts savings (e.g. known_aux_impact_kwh or learned model)
+        # but unit models fail to capture it (e.g. no affected units, or unit models predict 0 and fallback fails).
+        orphaned_aux_savings = 0.0
+        if global_aux_reduction > 0:
+            remaining = global_aux_reduction - unit_sum_aux_final - unassigned_aux_savings
+            if remaining > 0.001:
+                orphaned_aux_savings = remaining
+                unassigned_aux_savings += remaining
+
+        global_solar_effect = sum_applied_cooling - sum_applied_heating
+
+        # 4. Global Net Calculation — global-led anchor + per-(scope,
+        # mode) solar partitions (#992 c1 + #1035).  The arithmetic, the
+        # scoped-aux clamp, the cold-start fallback and the history behind
+        # them live in ``allocate_anchor_partitions``.
+        #
+        # Track A ``global_base`` / ``global_aux_reduction`` remain
+        # diagnostic output fields.  ``orphaned_aux_savings`` still
+        # surfaces Track A aux > per-entity sum.  ``unspecified_kwh =
+        # global_net − unit_sum_net`` recovers its original meaning
+        # (anchor vs. per-entity attribution delta); it is no longer ~0
+        # when the global magnitude diverges from the per-unit sum (e.g.
+        # a unit commanded OFF, whose per-unit net is forced to 0 but
+        # whose historical load still lives in the whole-house global
+        # base — OFF base is deliberately NOT subtracted from the
+        # anchor; the global magnitude is re-allocated across the active
+        # units).
+        global_net, applied_heating_eff, wasted_heating_clip = (
+            allocate_anchor_partitions(
+                global_base=global_base,
+                global_aux_reduction=global_aux_reduction,
+                global_solar_effect=global_solar_effect,
+                unit_sum_base=unit_sum_base,
+                sum_base_aux_affected=sum_base_aux_affected,
+                base_heating_in_scope=base_heating_in_scope,
+                base_cooling_in_scope=base_cooling_in_scope,
+                base_not_in_scope=base_not_in_scope,
+                sum_applied_heating=sum_applied_heating,
+                sum_applied_cooling=sum_applied_cooling,
+            )
+        )
+
+        # 4b. Solar carry-over reservoir release (#896 follow-up).
+        #
+        # ``_solar_carryover_state`` is the parallel-to-battery scalar
+        # charged ONLY from ``k × solar_heating_wasted`` in the hour-
+        # boundary processor.  Here we subtract its release from the
+        # heating-mode demand prediction — closing the loop the original
+        # #896 implementation deliberately left open (battery state was
+        # charged but never read by prediction).
+        #
+        # Strict heating-mode gate.  Both the release cap AND the
+        # distribution-share denominator use ``heating_only_unit_sum_net``,
+        # NOT the looser ``heating_unit_sum_net`` — see where the
+        # accumulator is initialised for why.
+        #
+        # Option (a) "blind decay": release_available is computed as the
+        # canonical EMA per-hour discharge ``state × (1 − decay)``; the
+        # state itself decays naturally on the next hour boundary via
+        # the EMA in hourly_processor.  Energy that has nowhere to go
+        # (when heating_only_unit_sum_net is below release_available) is
+        # lost to the clamp.  Estimated cost on a typical Norwegian
+        # install: ~1-2 kWh/year of 15-25,000 kWh — well below noise.
+        # See PR discussion for the option (a) vs (b) trade-off.
+        #
+        # Distribution: ``release_applied`` is distributed across the
+        # heating-mode units in ``unit_breakdown`` proportionally to
+        # each unit's pre-release ``net_kwh``, keeping the per-unit
+        # breakdown self-consistent with the post-release global net
+        # (``unspecified_kwh`` stays clean).
+        carryover_release_applied = 0.0
+        if carryover_state > 0.0 and heating_only_unit_sum_net > 0.0:
+            release_available = (
+                carryover_state * (1 - self.coordinator.solar_battery_decay)
+            )
+            carryover_release_applied = min(release_available, heating_only_unit_sum_net)
+
+        if carryover_release_applied > 0.0:
+            global_net = max(0.0, global_net - carryover_release_applied)
+            # Distribute across heating-mode units in unit_breakdown
+            # (only populated when ``detailed=True``).  Proportional
+            # share so larger consumers absorb more of the carry-over.
+            # Share denominator must match the release-cap accumulator
+            # (``heating_only_unit_sum_net``) so distribution sums to
+            # exactly ``carryover_release_applied``.
+            if detailed:
+                for entity_id, ud in unit_breakdown.items():
+                    if raw_unit_data[entity_id]["mode"] not in (
+                        MODE_HEATING, MODE_GUEST_HEATING
+                    ):
+                        continue
+                    unit_net = ud.get("net_kwh", 0.0)
+                    if unit_net <= 0:
+                        continue
+                    share = unit_net / heating_only_unit_sum_net
+                    unit_release = carryover_release_applied * share
+                    ud["net_kwh"] = round(max(0.0, unit_net - unit_release), 3)
+            # Keep accumulators consistent with the per-unit post-release
+            # values.  ``heating_unit_sum_net`` (returned as
+            # ``heating_total_kwh``) drops by the same amount since
+            # heating-only is a subset.
+            heating_unit_sum_net = max(
+                0.0, heating_unit_sum_net - carryover_release_applied
+            )
+            unit_sum_net = max(0.0, unit_sum_net - carryover_release_applied)
+
+        # 5. Calculate Deviation (Unspecified)
+        unspecified_kwh = global_net - unit_sum_net
+
+        return {
+            "total_kwh": round(global_net, 3),
+            "global_base_kwh": round(global_base, 3),
+            "global_aux_reduction_kwh": round(global_aux_reduction, 3),
+            "heating_total_kwh": round(heating_unit_sum_net, 3),
+            "cooling_total_kwh": round(cooling_unit_sum_net, 3),
+            "breakdown": {
+                "base_kwh": round(unit_sum_base, 3),
+                "aux_reduction_kwh": round(unit_sum_aux_final, 3),
+                # Anchor-consistent solar aggregates (#1035 bug 2): the
+                # heating solar clipped by the anchor is moved from applied
+                # to wasted so normalization (global base learning) and the
+                # battery EMA don't credit phantom solar above the anchor.
+                "solar_reduction_kwh": round(unit_sum_solar_final - wasted_heating_clip, 3),
+                "solar_wasted_kwh": round(unit_sum_solar_wasted + wasted_heating_clip, 3),
+                "solar_heating_wasted_kwh": round(sum_wasted_heating + wasted_heating_clip, 3),
+                "solar_heating_applied_kwh": round(applied_heating_eff, 3),
+                "solar_cooling_applied_kwh": round(sum_applied_cooling, 3),
+                "carryover_release_kwh": round(carryover_release_applied, 3),
+                "unassigned_aux_savings": round(unassigned_aux_savings, 3),
+                "orphaned_aux_savings": round(orphaned_aux_savings, 3),
+                "unspecified_kwh": round(unspecified_kwh, 3)
+            },
+            "unit_breakdown": unit_breakdown
+        }
 
     def calculate_total_power(
         self,
@@ -613,10 +940,7 @@ class StatisticsManager:
         # --- Track B: Unit Models (Bottom-Up) ---
         # Pass 1: Collect Raw Values
         raw_unit_data = {}
-        sum_affected_aux = 0.0
         unit_sum_base = 0.0
-        heating_solar_reduction_sum = 0.0
-        cooling_solar_gain_sum = 0.0
 
         # Optimization: Use set for O(1) lookup of affected entities
         aux_affected_set = None
@@ -630,14 +954,15 @@ class StatisticsManager:
             # Resolve effective mode up-front so per-unit bucket lookups
             # (base + aux) can route cooling-mode samples to the dedicated
             # "cooling" wind-bucket (#885).  Heating samples continue to
-            # use the hour's actual wind bucket.  The mode value is reused
-            # below for the cooling-vs-heating solar-gain split.
+            # use the hour's actual wind bucket.
             if unit_modes and entity_id in unit_modes:
                 unit_mode = unit_modes[entity_id]
             else:
                 unit_mode = self.coordinator.get_unit_mode(entity_id)
             effective_wind_bucket = (
-                COOLING_WIND_BUCKET if unit_mode == MODE_COOLING else wind_bucket
+                COOLING_WIND_BUCKET
+                if unit_mode in (MODE_COOLING, MODE_GUEST_COOLING)
+                else wind_bucket
             )
 
             # Base Prediction
@@ -658,7 +983,6 @@ class StatisticsManager:
                 if is_affected:
                     unit_aux_data = aux_coeffs_per_unit.get(entity_id, {})
                     aux_reduction = self._get_prediction_from_model(unit_aux_data, temp_key, effective_wind_bucket, temp, self.coordinator.balance_point)
-                    sum_affected_aux += aux_reduction
 
             # Solar Reduction
             unit_solar_reduction = 0.0
@@ -734,13 +1058,6 @@ class StatisticsManager:
             # until the cooling base bucket has at least
             # LEARNING_BUFFER_THRESHOLD samples).
 
-            # Mode already resolved above (unit_mode) and reused here.
-            if self.coordinator.solar_enabled:
-                if unit_mode == MODE_COOLING:
-                    cooling_solar_gain_sum += unit_solar_reduction
-                else:
-                    heating_solar_reduction_sum += unit_solar_reduction
-
             raw_unit_data[entity_id] = {
                 "base": base_kwh,
                 "raw_aux": aux_reduction,
@@ -749,275 +1066,7 @@ class StatisticsManager:
                 "affected": is_affected
             }
 
-        # --- Pass 2: Finalize Breakdown ---
-        unit_sum_net = 0.0
-        unit_sum_aux_final = 0.0
-        unit_sum_solar_final = 0.0  # This now tracks APPLIED solar
-        unit_sum_solar_wasted = 0.0  # This tracks WASTED solar
-        unassigned_aux_savings = 0.0
-        unit_breakdown = {}
-
-        # 3. Global Solar Adjustment (Respect Heating vs Cooling contributions)
-        # Re-calculate global solar effect using the APPLIED (saturated) values to ensure consistency
-        sum_applied_heating = 0.0
-        sum_applied_cooling = 0.0
-        # Per-(scope, mode) partition accumulators for the SOLAR aggregate
-        # clamp (#992 commit 1).  The legacy ``max(0, global_net_after_aux
-        # + global_solar_effect)`` clamp absorbed base demand from
-        # out-of-scope entities (cellars, DHW, parasitic loads) when
-        # in-scope heating units saturated, and let heating-side solar
-        # reduction cancel cooling-side base on mixed-mode hours.  We
-        # rebuild the post-aux/post-solar total from explicit partitions:
-        #   heating-in-solar-scope: clamped at 0 per partition (solar
-        #     can only reduce in-scope heating demand)
-        #   cooling-in-solar-scope: additive (cooling solar increases
-        #     demand)
-        #   not-in-solar-scope: base passes through (OFF/DHW/unknown
-        #     mode AND entities outside solar_affected_entities)
-        # Partition base uses ``net_after_aux = base − applied_aux`` so
-        # the aux flow continues to run on the existing global path;
-        # commit 2 will fix the aux scope leak with a parallel split.
-        scope_set = getattr(self.coordinator, "_solar_affected_set", None)
-        if scope_set is None:
-            # Legacy default: all energy_sensors are solar-affected.
-            scope_set = frozenset(self.coordinator.energy_sensors)
-        base_heating_in_scope = 0.0
-        base_cooling_in_scope = 0.0
-        base_not_in_scope = 0.0
-        # Σ base over aux-affected entities — the ceiling for the scoped
-        # aux clamp on the global anchor (#1035).  Aux can reduce demand
-        # by at most the aux-affected entities' total base, so clamping
-        # global_aux_reduction at this sum stops Track A's global aux
-        # belief from deleting out-of-scope base (the leak #992 c2 was
-        # justified by, now closed with a clamp instead of an anchor swap).
-        sum_base_aux_affected = 0.0
-        # Heating-only wasted (#896).  Cooling-mode saturation returns
-        # wasted=0 today (see solar.calculate_saturation), so summing
-        # only on the heating branch is structurally equivalent to the
-        # total wasted aggregate; exposing it as its own field makes
-        # the contract explicit at downstream call sites (battery EMA
-        # in hourly_processor, feedback-sweep replay in diagnose_solar)
-        # and insulates them from any future change that lets cooling
-        # produce non-zero wasted.
-        sum_wasted_heating = 0.0
-        heating_unit_sum_net = 0.0
-        cooling_unit_sum_net = 0.0
-        # Strictly-heating-mode net for carryover release (#896 follow-up).
-        # ``heating_unit_sum_net`` accumulates in the non-cooling
-        # branch which also catches DHW (no explicit case in
-        # ``solar.calculate_saturation`` → falls through to "unknown
-        # mode" with ``final_net = net_demand``).  Using
-        # ``heating_unit_sum_net`` as the release cap would let an
-        # all-DHW install pull release out of global net while the
-        # per-unit distribution loop (gated to MODE_HEATING /
-        # MODE_GUEST_HEATING) skips every unit — global net drops but
-        # ``unit_breakdown`` sum doesn't, breaking the
-        # ``unspecified_kwh`` accounting invariant.  This accumulator
-        # is built only from heating-regime units, matching the
-        # release distribution loop's filter exactly.
-        heating_only_unit_sum_net = 0.0
-
-        for entity_id, data in raw_unit_data.items():
-            # Per-entity pass-2 via _resolve_entity_net (#996) — single
-            # source of truth shared with calculate_total_power_4d and
-            # _calculate_fallback_projection.  Track A vs Track B
-            # discrepancies still surface as 'orphaned_aux_savings'
-            # (positive overflow) downstream.
-            applied_aux, overflow_aux, net_after_aux, solar_applied, solar_wasted, net_final = (
-                self._resolve_entity_net(
-                    base_kwh=data["base"],
-                    raw_aux_kwh=data["raw_aux"],
-                    aux_affected=data["affected"],
-                    solar_kwh=data["solar"],
-                    mode=data["mode"],
-                )
-            )
-            if overflow_aux > 0:
-                unassigned_aux_savings += overflow_aux
-
-            if data["affected"]:
-                sum_base_aux_affected += data["base"]
-
-            # Store Breakdown (Only if detailed)
-            if detailed:
-                unit_breakdown[entity_id] = {
-                    "net_kwh": round(net_final, 3),
-                    "base_kwh": round(data["base"], 3),
-                    "aux_reduction_kwh": round(applied_aux, 3),
-                    "raw_aux_kwh": round(data["raw_aux"] if data["affected"] else 0.0, 3),
-                    "overflow_kwh": round(overflow_aux, 3),
-                    "clamped": overflow_aux > 0.001,
-                    "solar_reduction_kwh": round(solar_applied, 3),  # Changed from Potential to Applied
-                    "raw_solar_kwh": round(data["solar"], 3),        # New: Potential
-                    "solar_wasted_kwh": round(solar_wasted, 3)       # New: Wasted
-                }
-
-            # Accumulate Global Stats
-            # Optimization: Calculate these here to avoid iterating unit_breakdown later
-            # This also fixes a bug where detailed=False resulted in 0 solar effect
-            # Partition for the per-(scope, mode) solar clamp (#992 c1).
-            in_solar_scope = entity_id in scope_set
-            if data["mode"] in (MODE_COOLING, MODE_GUEST_COOLING):
-                sum_applied_cooling += solar_applied
-                cooling_unit_sum_net += net_final
-                if in_solar_scope:
-                    base_cooling_in_scope += net_after_aux
-                else:
-                    base_not_in_scope += net_after_aux
-            else:
-                # Heating regimes (MODE_HEATING / MODE_GUEST_HEATING)
-                # AND fall-through modes (OFF / DHW / unknown — whose
-                # ``calculate_saturation`` returns ``solar_applied = 0``
-                # so the global solar effect aggregate is unchanged).
-                sum_applied_heating += solar_applied
-                heating_unit_sum_net += net_final
-                if data["mode"] in (MODE_HEATING, MODE_GUEST_HEATING):
-                    # Heating-only wasted (#896).  Gate on heating modes
-                    # explicitly so OFF/DHW don't contaminate the
-                    # heating-only release accumulator.
-                    sum_wasted_heating += solar_wasted
-                    heating_only_unit_sum_net += net_final
-                    # Solar-partition base for #992 commit 1.  Out-of-
-                    # scope heating units (cellars, parasitic loads
-                    # excluded from solar_affected_entities) flow into
-                    # the not-in-scope partition so the per-(scope, mode)
-                    # solar clamp doesn't absorb their base.
-                    if in_solar_scope:
-                        base_heating_in_scope += net_after_aux
-                    else:
-                        base_not_in_scope += net_after_aux
-                else:
-                    # DHW / unknown — solar has no effect (``solar_applied =
-                    # 0`` from the fall-through branch of
-                    # ``calculate_saturation``) but the entity is still
-                    # consuming, so its base passes through to the
-                    # not-in-scope partition.  MODE_OFF is excluded here
-                    # because ``calculate_saturation(MODE_OFF)`` overrides
-                    # ``final_net`` to 0 (the entity is commanded off, so
-                    # we predict no consumption) — adding its base to the
-                    # partition would inflate ``total_kwh`` beyond the
-                    # per-entity sum and surface as ``unspecified_kwh``.
-                    if data["mode"] != MODE_OFF:
-                        base_not_in_scope += net_after_aux
-
-            unit_sum_net += net_final
-            unit_sum_aux_final += applied_aux
-            unit_sum_solar_final += solar_applied
-            unit_sum_solar_wasted += solar_wasted
-
-        # Check for unassigned global savings (orphaned or overflow not captured by units)
-        # This handles the case where Global Model predicts savings (e.g. known_aux_impact_kwh or learned model)
-        # but unit models fail to capture it (e.g. no affected units, or unit models predict 0 and fallback fails).
-        orphaned_aux_savings = 0.0
-        if effective_aux_active and global_aux_reduction > 0:
-            remaining = global_aux_reduction - unit_sum_aux_final - unassigned_aux_savings
-            if remaining > 0.001:
-                orphaned_aux_savings = remaining
-                unassigned_aux_savings += remaining
-
-        global_solar_effect = sum_applied_cooling - sum_applied_heating
-
-        # 4. Global Net Calculation — global-led anchor + per-(scope,
-        # mode) solar partitions (#992 c1 + #1035).
-        #
-        # The global model is the magnitude anchor for ``total_kwh``.
-        # #1035 reverts #992 commit 2's per-unit-sum anchor (which lacked
-        # the global U-curve's self-correction above the balance point
-        # and was vulnerable to thermostatic-load contamination —
-        # inflating warm/shoulder-day predictions) while keeping commit
-        # 1's solar partitions.  Per-unit base is attribution only
-        # (``unit_breakdown``); the global base governs the magnitude.
-        #
-        # Anchor: ``max(0, global_base − min(global_aux_reduction,
-        # Σ_{e ∈ aux_affected} base_e))``.  The ``min()`` is the
-        # scoped-aux clamp that closes the leak commit 2 was justified
-        # by: aux can reduce demand by at most the aux-affected
-        # entities' total base, so the global aux reduction can never
-        # delete out-of-scope base.  This is the narrow clamp the leak
-        # actually called for — not an architecture swap.
-        #
-        # The anchor is allocated across the three partitions
-        # (heating-in-scope / cooling-in-scope / not-in-scope) by each
-        # partition's share of Σ ``net_after_aux`` — commit 1's original
-        # design (see ``test_per_scope_mode_solar_clamp`` docstring).
-        # Solar is then applied per partition: heating clamps at 0
-        # (solar only reduces in-scope heating demand), cooling adds,
-        # not-in-scope passes through.  Shares sum to 1, so the
-        # pre-solar partition sum equals the anchor exactly; with
-        # un-clamped heating the result reduces to ``anchor +
-        # global_solar_effect`` — identical to the cold-start fallback.
-        #
-        # Track A ``global_base`` / ``global_aux_reduction`` remain
-        # diagnostic output fields.  ``orphaned_aux_savings`` still
-        # surfaces Track A aux > per-entity sum.  ``unspecified_kwh =
-        # global_net − unit_sum_net`` recovers its original meaning
-        # (anchor vs. per-entity attribution delta); it is no longer ~0
-        # when the global magnitude diverges from the per-unit sum (e.g.
-        # a unit commanded OFF, whose per-unit net is forced to 0 but
-        # whose historical load still lives in the whole-house global
-        # base — OFF base is deliberately NOT subtracted from the
-        # anchor; the global magnitude is re-allocated across the active
-        # units).
-        #
-        # Cold-start / no-per-unit-data fallback: when the partition
-        # accumulators sum to zero (no ``energy_sensors`` configured,
-        # or empty ``_correlation_data_per_unit``), the per-(scope, mode)
-        # split has no information.  Fall back to the legacy Track A
-        # formula ``max(0, global_base − global_aux_reduction) +
-        # global_solar_effect`` clamped at 0 — bit-identical pre-#992
-        # behaviour for installs that have not yet learned per-entity
-        # buckets.
-        global_net, applied_heating_eff, wasted_heating_clip = (
-            allocate_anchor_partitions(
-                global_base=global_base,
-                global_aux_reduction=global_aux_reduction,
-                global_solar_effect=global_solar_effect,
-                unit_sum_base=unit_sum_base,
-                sum_base_aux_affected=sum_base_aux_affected,
-                base_heating_in_scope=base_heating_in_scope,
-                base_cooling_in_scope=base_cooling_in_scope,
-                base_not_in_scope=base_not_in_scope,
-                sum_applied_heating=sum_applied_heating,
-                sum_applied_cooling=sum_applied_cooling,
-            )
-        )
-
-        # 4b. Solar carry-over reservoir release (#896 follow-up).
-        #
-        # ``_solar_carryover_state`` is the parallel-to-battery scalar
-        # charged ONLY from ``k × solar_heating_wasted`` in the hour-
-        # boundary processor.  Here we subtract its release from the
-        # heating-mode demand prediction — closing the loop the original
-        # #896 implementation deliberately left open (battery state was
-        # charged but never read by prediction).
-        #
-        # Strict heating-mode gate.  Both the release cap AND the
-        # distribution-share denominator use ``heating_only_unit_sum_net``
-        # (built only from MODE_HEATING / MODE_GUEST_HEATING units),
-        # NOT the looser ``heating_unit_sum_net`` which accumulates in
-        # the non-cooling branch (also catches DHW, whose
-        # ``calculate_saturation`` falls through to "unknown mode" with
-        # ``final_net = net_demand``).  Using the looser accumulator
-        # would let an all-DHW install pull release out of global net
-        # while the per-unit distribution loop (filtered to heating
-        # regimes) skips every unit — global net drops but
-        # ``unit_breakdown`` sum doesn't, breaking the
-        # ``unspecified_kwh`` accounting invariant.
-        #
-        # Option (a) "blind decay": release_available is computed as the
-        # canonical EMA per-hour discharge ``state × (1 − decay)``; the
-        # state itself decays naturally on the next hour boundary via
-        # the EMA in hourly_processor.  Energy that has nowhere to go
-        # (when heating_only_unit_sum_net is below release_available) is
-        # lost to the clamp.  Estimated cost on a typical Norwegian
-        # install: ~1-2 kWh/year of 15-25,000 kWh — well below noise.
-        # See PR discussion for the option (a) vs (b) trade-off.
-        #
-        # Distribution: ``release_applied`` is distributed across the
-        # heating-mode units in ``unit_breakdown`` proportionally to
-        # each unit's pre-release ``net_kwh``, keeping the per-unit
-        # breakdown self-consistent with the post-release global net
-        # (``unspecified_kwh`` stays clean).
+        # --- Pass 2: carry-over state, then the shared accounting --------
         # ``carryover_state_override`` lets forecast call sites pass a
         # forward-decayed state value (``state_now × decay^N`` for the
         # N-th forecast hour) without mutating the live state.  When
@@ -1035,74 +1084,14 @@ class StatisticsManager:
             # access returns a MagicMock instance — coerce to 0.0 when
             # the value isn't a real number.
             state_to_use = _state_attr if isinstance(_state_attr, (int, float)) else 0.0
-        carryover_release_applied = 0.0
-        if state_to_use > 0.0 and heating_only_unit_sum_net > 0.0:
-            release_available = (
-                state_to_use * (1 - self.coordinator.solar_battery_decay)
-            )
-            carryover_release_applied = min(release_available, heating_only_unit_sum_net)
-
-        if carryover_release_applied > 0.0:
-            global_net = max(0.0, global_net - carryover_release_applied)
-            # Distribute across heating-mode units in unit_breakdown
-            # (only populated when ``detailed=True``).  Proportional
-            # share so larger consumers absorb more of the carry-over.
-            # Share denominator must match the release-cap accumulator
-            # (``heating_only_unit_sum_net``) so distribution sums to
-            # exactly ``carryover_release_applied``.
-            if detailed:
-                for entity_id, ud in unit_breakdown.items():
-                    udata = raw_unit_data.get(entity_id)
-                    if udata is None:
-                        continue
-                    if udata["mode"] not in (MODE_HEATING, MODE_GUEST_HEATING):
-                        continue
-                    unit_net = ud.get("net_kwh", 0.0)
-                    if unit_net <= 0:
-                        continue
-                    share = unit_net / heating_only_unit_sum_net
-                    unit_release = carryover_release_applied * share
-                    ud["net_kwh"] = round(max(0.0, unit_net - unit_release), 3)
-            # Keep accumulators consistent with the per-unit post-release
-            # values.  ``heating_unit_sum_net`` (returned as
-            # ``heating_total_kwh``) drops by the same amount since
-            # heating-only is a subset.
-            heating_unit_sum_net = max(
-                0.0, heating_unit_sum_net - carryover_release_applied
-            )
-            heating_only_unit_sum_net = max(
-                0.0, heating_only_unit_sum_net - carryover_release_applied
-            )
-            unit_sum_net = max(0.0, unit_sum_net - carryover_release_applied)
-
-        # 5. Calculate Deviation (Unspecified)
-        unspecified_kwh = global_net - unit_sum_net
-
-        return {
-            "total_kwh": round(global_net, 3),
-            "global_base_kwh": round(global_base, 3),
-            "global_aux_reduction_kwh": round(global_aux_reduction, 3),
-            "heating_total_kwh": round(heating_unit_sum_net, 3),
-            "cooling_total_kwh": round(cooling_unit_sum_net, 3),
-            "breakdown": {
-                "base_kwh": round(unit_sum_base, 3),
-                "aux_reduction_kwh": round(unit_sum_aux_final, 3),
-                # Anchor-consistent solar aggregates (#1035 bug 2): the
-                # heating solar clipped by the anchor is moved from applied
-                # to wasted so normalization (global base learning) and the
-                # battery EMA don't credit phantom solar above the anchor.
-                "solar_reduction_kwh": round(unit_sum_solar_final - wasted_heating_clip, 3),
-                "solar_wasted_kwh": round(unit_sum_solar_wasted + wasted_heating_clip, 3),
-                "solar_heating_wasted_kwh": round(sum_wasted_heating + wasted_heating_clip, 3),
-                "solar_heating_applied_kwh": round(applied_heating_eff, 3),
-                "solar_cooling_applied_kwh": round(sum_applied_cooling, 3),
-                "carryover_release_kwh": round(carryover_release_applied, 3),
-                "unassigned_aux_savings": round(unassigned_aux_savings, 3),
-                "orphaned_aux_savings": round(orphaned_aux_savings, 3),
-                "unspecified_kwh": round(unspecified_kwh, 3)
-            },
-            "unit_breakdown": unit_breakdown
-        }
+        return self._finalize_total_power(
+            raw_unit_data,
+            global_base=global_base,
+            global_aux_reduction=global_aux_reduction,
+            unit_sum_base=unit_sum_base,
+            carryover_state=state_to_use,
+            detailed=detailed,
+        )
 
     def calculate_total_power_4d(
         self,
@@ -1418,7 +1407,6 @@ class StatisticsManager:
 
         # --- Track B: Unit Models (Bottom-Up) ---------------------------
         raw_unit_data: dict = {}
-        sum_affected_aux = 0.0
         unit_sum_base = 0.0
 
         aux_affected_set = None
@@ -1443,7 +1431,9 @@ class StatisticsManager:
             else:
                 unit_mode = self.coordinator.get_unit_mode(entity_id)
             effective_wind_bucket = (
-                COOLING_WIND_BUCKET if unit_mode == MODE_COOLING else wind_bucket
+                COOLING_WIND_BUCKET
+                if unit_mode in (MODE_COOLING, MODE_GUEST_COOLING)
+                else wind_bucket
             )
 
             # Base prediction (identical to 3D).
@@ -1469,13 +1459,15 @@ class StatisticsManager:
                         unit_aux_data, temp_key, effective_wind_bucket, temp,
                         self.coordinator.balance_point,
                     )
-                    sum_affected_aux += aux_reduction
 
             # --- 4D solar branch ---------------------------------------
             unit_solar_reduction = 0.0
+            # Only the base half of 3D's cold-start gate: an unlearned 4D
+            # coefficient already reads as zero (coefficients_4d_are_learned),
+            # and the 3D coefficient says nothing about the 4D one.
             cooling_solar_cold_start = (
                 unit_mode in (MODE_COOLING, MODE_GUEST_COOLING)
-                and self._is_cooling_solar_cold_start(entity_id)
+                and not self._has_cooling_base(entity_id)
             )
             if solar_gate_open and not cooling_solar_cold_start:
                 unit_coeff_4d = self.coordinator.solar.calculate_unit_coefficient_4d(
@@ -1506,155 +1498,37 @@ class StatisticsManager:
                 "affected": is_affected,
             }
 
-        # --- Pass 2: Finalize Breakdown (identical 3D arithmetic) -------
-        unit_sum_net = 0.0
-        unit_sum_aux_final = 0.0
-        unit_sum_solar_final = 0.0
-        unit_sum_solar_wasted = 0.0
-        unassigned_aux_savings = 0.0
-        unit_breakdown: dict = {}
-
-        sum_applied_heating = 0.0
-        sum_applied_cooling = 0.0
-        sum_wasted_heating = 0.0
-        heating_unit_sum_net = 0.0
-        cooling_unit_sum_net = 0.0
-        # Per-(scope, mode) partition accumulators for the 4D shadow
-        # path (#992 commit 3 — parallel to commits 1+2 on the 3D
-        # ``calculate_total_power``).  Same partition semantics: the
-        # legacy ``max(0, global_base − global_aux_reduction) +
-        # global_solar_effect`` formula absorbed out-of-scope base
-        # demand and mode-mixed solar effects.  4D shadow had to mirror
-        # the bug to stay diff-comparable; now both paths share the
-        # corrected per-partition aggregation.
-        scope_set = getattr(self.coordinator, "_solar_affected_set", None)
-        if scope_set is None:
-            scope_set = frozenset(self.coordinator.energy_sensors)
-        base_heating_in_scope = 0.0
-        base_cooling_in_scope = 0.0
-        base_not_in_scope = 0.0
-        # Scoped-aux-clamp ceiling — see 3D path (#1035).
-        sum_base_aux_affected = 0.0
-
-        for entity_id, data in raw_unit_data.items():
-            # Per-entity pass-2 via _resolve_entity_net (#996) — shared with
-            # 3D calculate_total_power and _calculate_fallback_projection.
-            applied_aux, overflow_aux, net_after_aux, solar_applied, solar_wasted, net_final = (
-                self._resolve_entity_net(
-                    base_kwh=data["base"],
-                    raw_aux_kwh=data["raw_aux"],
-                    aux_affected=data["affected"],
-                    solar_kwh=data["solar"],
-                    mode=data["mode"],
-                )
-            )
-            if overflow_aux > 0:
-                unassigned_aux_savings += overflow_aux
-
-            if data["affected"]:
-                sum_base_aux_affected += data["base"]
-
-            if detailed:
-                unit_breakdown[entity_id] = {
-                    "net_kwh": round(net_final, 3),
-                    "base_kwh": round(data["base"], 3),
-                    "aux_reduction_kwh": round(applied_aux, 3),
-                    "raw_aux_kwh": round(data["raw_aux"] if data["affected"] else 0.0, 3),
-                    "overflow_kwh": round(overflow_aux, 3),
-                    "clamped": overflow_aux > 0.001,
-                    "solar_reduction_kwh": round(solar_applied, 3),
-                    "raw_solar_kwh": round(data["solar"], 3),
-                    "solar_wasted_kwh": round(solar_wasted, 3),
-                }
-
-            in_solar_scope = entity_id in scope_set
-            if data["mode"] in (MODE_COOLING, MODE_GUEST_COOLING):
-                sum_applied_cooling += solar_applied
-                cooling_unit_sum_net += net_final
-                if in_solar_scope:
-                    base_cooling_in_scope += net_after_aux
-                else:
-                    base_not_in_scope += net_after_aux
-            else:
-                sum_applied_heating += solar_applied
-                heating_unit_sum_net += net_final
-                if data["mode"] in (MODE_HEATING, MODE_GUEST_HEATING):
-                    sum_wasted_heating += solar_wasted
-                    if in_solar_scope:
-                        base_heating_in_scope += net_after_aux
-                    else:
-                        base_not_in_scope += net_after_aux
-                else:
-                    # DHW / unknown — solar no-op, base passes through.
-                    # MODE_OFF excluded: see 3D path for rationale
-                    # (``calculate_saturation`` overrides final_net=0).
-                    if data["mode"] != MODE_OFF:
-                        base_not_in_scope += net_after_aux
-
-            unit_sum_net += net_final
-            unit_sum_aux_final += applied_aux
-            unit_sum_solar_final += solar_applied
-            unit_sum_solar_wasted += solar_wasted
-
-        orphaned_aux_savings = 0.0
-        if effective_aux_active and global_aux_reduction > 0:
-            remaining = (
-                global_aux_reduction - unit_sum_aux_final - unassigned_aux_savings
-            )
-            if remaining > 0.001:
-                orphaned_aux_savings = remaining
-                unassigned_aux_savings += remaining
-
-        global_solar_effect = sum_applied_cooling - sum_applied_heating
-        global_net, applied_heating_eff, wasted_heating_clip = (
-            allocate_anchor_partitions(
-                global_base=global_base,
-                global_aux_reduction=global_aux_reduction,
-                global_solar_effect=global_solar_effect,
-                unit_sum_base=unit_sum_base,
-                sum_base_aux_affected=sum_base_aux_affected,
-                base_heating_in_scope=base_heating_in_scope,
-                base_cooling_in_scope=base_cooling_in_scope,
-                base_not_in_scope=base_not_in_scope,
-                sum_applied_heating=sum_applied_heating,
-                sum_applied_cooling=sum_applied_cooling,
-            )
-        )
-
+        # --- Pass 2: accounting shared with 3D ---------------------------
         # Carryover release (#896) is intentionally NOT applied in the 4D
-        # shadow path — see method docstring.  Fixed at 0 so the field
+        # shadow path — see method docstring.  A zero state releases
+        # nothing and leaves ``carryover_release_kwh`` at 0, so the field
         # is present for downstream shadow-vs-live comparison code.
-        carryover_release_applied = 0.0
-
-        unspecified_kwh = global_net - unit_sum_net
-
         return {
             "pipeline": "4d_shadow",
             "dni_dhi_source": dni_dhi_source,
-            "total_kwh": round(global_net, 3),
-            "global_base_kwh": round(global_base, 3),
-            "global_aux_reduction_kwh": round(global_aux_reduction, 3),
-            "heating_total_kwh": round(heating_unit_sum_net, 3),
-            "cooling_total_kwh": round(cooling_unit_sum_net, 3),
-            "breakdown": {
-                "base_kwh": round(unit_sum_base, 3),
-                "aux_reduction_kwh": round(unit_sum_aux_final, 3),
-                # Anchor-consistent solar aggregates (#1035 bug 2) — see 3D.
-                "solar_reduction_kwh": round(unit_sum_solar_final - wasted_heating_clip, 3),
-                "solar_wasted_kwh": round(unit_sum_solar_wasted + wasted_heating_clip, 3),
-                "solar_heating_wasted_kwh": round(sum_wasted_heating + wasted_heating_clip, 3),
-                "solar_heating_applied_kwh": round(applied_heating_eff, 3),
-                "solar_cooling_applied_kwh": round(sum_applied_cooling, 3),
-                "carryover_release_kwh": round(carryover_release_applied, 3),
-                "unassigned_aux_savings": round(unassigned_aux_savings, 3),
-                "orphaned_aux_savings": round(orphaned_aux_savings, 3),
-                "unspecified_kwh": round(unspecified_kwh, 3),
-            },
-            "unit_breakdown": unit_breakdown,
+            **self._finalize_total_power(
+                raw_unit_data,
+                global_base=global_base,
+                global_aux_reduction=global_aux_reduction,
+                unit_sum_base=unit_sum_base,
+                carryover_state=0.0,
+                detailed=detailed,
+            ),
         }
 
+    def _has_cooling_base(self, entity_id: str) -> bool:
+        """Has the base learner written any cooling bucket for this entity?"""
+        unit_data = self.coordinator.model.correlation_data_per_unit.get(entity_id)
+        return isinstance(unit_data, dict) and any(
+            isinstance(buckets, dict) and COOLING_WIND_BUCKET in buckets
+            for buckets in unit_data.values()
+        )
+
     def _is_cooling_solar_cold_start(self, entity_id: str) -> bool:
-        """Detect cooling-regime cold-start for an entity.
+        """Detect cooling-regime cold-start for an entity in the 3D model.
+
+        3D only: the second prong reads the 3D coefficient.  4D uses
+        :meth:`_has_cooling_base` alone, see ``calculate_total_power_4d``.
 
         Two-pronged gate (#921):
 
@@ -1700,14 +1574,7 @@ class StatisticsManager:
         ``unit_solar_reduction = 0`` for cooling-mode prediction.
         """
         # Prong 1: base-model gate.
-        unit_data = self.coordinator.model.correlation_data_per_unit.get(entity_id)
-        if not isinstance(unit_data, dict):
-            return True
-        has_cooling_bucket = any(
-            isinstance(buckets, dict) and COOLING_WIND_BUCKET in buckets
-            for buckets in unit_data.values()
-        )
-        if not has_cooling_bucket:
+        if not self._has_cooling_base(entity_id):
             return True
 
         # Prong 2: solar-coefficient learned-flag gate.
@@ -2036,7 +1903,7 @@ class StatisticsManager:
             return 0.0
 
         for day_data in self.coordinator.model.daily_history.values():
-            if day_data and "kwh" in day_data:
+            if day_data and "kwh" in day_data and not house_marked_invalid(day_data):
                 kwh = day_data["kwh"]
                 if kwh > max_kwh:
                     max_kwh = kwh
@@ -2066,6 +1933,8 @@ class StatisticsManager:
         samples = []
         for day_data in self.coordinator.model.daily_history.values():
             if not day_data or "temp" not in day_data or "kwh" not in day_data:
+                continue
+            if house_marked_invalid(day_data):
                 continue
 
             d_temp = day_data["temp"]
@@ -2954,6 +2823,15 @@ class StatisticsManager:
             )
 
             expected_so_far = hist_expected + curr_expected
+            # The hour in progress goes with the current mode.
+            guest_actual, guest_expected = self._guest_hours(entity_id, processed_logs)
+            if self.coordinator.get_unit_mode(entity_id) in GUEST_MODES:
+                guest_actual += self.coordinator.collector.delta_per_unit.get(entity_id, 0.0)
+                guest_expected += curr_expected
+            else:
+                # Its hours as a guest unit earlier today are not its deviation.
+                actual_so_far -= guest_actual
+                expected_so_far -= guest_expected
             total_obs_count = hist_obs_count + curr_obs_count
             total_hours = hist_hours + curr_hours
 
@@ -2972,45 +2850,29 @@ class StatisticsManager:
             elif avg_obs_count >= 5:
                 confidence = "medium"
 
-            is_unusual, dev_score, dev_threshold = self._is_deviation_unusual(deviation, expected_so_far, avg_obs_count)
+            is_over, dev_score, dev_threshold = self._is_deviation_unusual(deviation, expected_so_far, avg_obs_count)
 
-            # Suppress deviation warnings for aux-affected units during cooldown
-            # (thermal lag bias makes the base model unreliable for these units)
-            cooldown_suppressed = False
-            if is_unusual and self.coordinator.aux_cooldown_active:
-                affected_set = self.coordinator.aux_affected_entities or []
-                if entity_id in affected_set:
-                    cooldown_suppressed = True
+            # Aux-affected units are not flagged during cooldown: thermal lag
+            # makes the base model unreliable for them.
+            suppressed = bool(self.coordinator.aux_cooldown_active) and (
+                entity_id in (self.coordinator.aux_affected_entities or [])
+            )
+            was_flagged = self._unusual_flags.get(entity_id, {}).get("flagged", False)
+            unusual = self._update_unusual_flag(
+                entity_id, now, deviation,
+                None if suppressed else is_over, dev_score, dev_threshold,
+            )
+            if is_over is None:
+                unusual = None  # too few observations to judge
 
-            if is_unusual and not cooldown_suppressed:
-                # DEBUG, not WARNING — the log level follows who owns the
-                # decision, not how interesting the number is.
-                #
-                # WARNING means "the operator should look at the
-                # component".  A deviation measurement is user-domain
-                # data: whether a given deviation is worth acting on
-                # depends on season, occupancy and what this particular
-                # household considers actionable, and the component holds
-                # none of that.  It holds the mechanism — how far actual
-                # departed from expected — and publishes it on the
-                # deviation sensor (``unusual``, ``deviation_score``,
-                # ``deviation_threshold``, ``confidence``, ``contributors``),
-                # which is where a user automation can apply its own
-                # policy with the context we lack.
-                #
-                # The volume was the symptom that surfaced it: this runs
-                # once per coordinator update, so a score resting near its
-                # threshold re-logged every minute — 737 lines in 24 h on
-                # the reference install, 63 % of all WARNING/ERROR output,
-                # burying unrelated problems.  But the level would have
-                # been wrong at seven lines too.
-                #
-                # NOTE for anyone extending this: moving the line did NOT
-                # fix the oscillation.  ``_is_deviation_unusual`` is a bare
-                # ``score > threshold`` with no hysteresis, so ``unusual``
-                # flips in the sensor attribute exactly as it did in the
-                # log.  Automations should key on the score/threshold pair
-                # rather than the boolean until that is addressed.
+            if unusual and not was_flagged:
+                # DEBUG, not WARNING: the log level follows who owns the
+                # decision.  WARNING means "the operator should look at the
+                # component", but whether a deviation is worth acting on
+                # depends on season, occupancy and what this household
+                # considers actionable, and the component knows none of that.
+                # It publishes the measurement on the deviation sensor, where
+                # an automation can apply its own policy.
                 _LOGGER.debug(
                     f"Unusual Deviation Detected for {name} ({entity_id}): "
                     f"Deviation={deviation:.2f} kWh, Expected={expected_so_far:.2f} kWh, "
@@ -3023,9 +2885,11 @@ class StatisticsManager:
                 "deviation": round(deviation, 2),
                 "actual": round(actual_so_far, 2),
                 "expected": round(expected_so_far, 2),
+                "guest_kwh": round(guest_actual, 2),
+                "guest_deviation": round(guest_actual - guest_expected, 2),
                 "observation_count": round(avg_obs_count, 1),
                 "confidence": confidence,
-                "unusual": is_unusual,
+                "unusual": unusual,
                 "deviation_score": round(dev_score, 3) if dev_score is not None else None,
                 "deviation_threshold": dev_threshold,
             })
@@ -3033,6 +2897,17 @@ class StatisticsManager:
 
         breakdown.sort(key=lambda x: abs(x["deviation"]), reverse=True)
         return breakdown
+
+    @staticmethod
+    def _guest_hours(entity_id: str, processed_logs: list[dict]) -> tuple[float, float]:
+        """A unit's (actual, expected) kWh in today's completed guest-mode hours."""
+        actual = expected = 0.0
+        for item in processed_logs:
+            log = item["log"]
+            if (log.get("unit_modes") or {}).get(entity_id) in GUEST_MODES:
+                actual += (log.get("unit_breakdown") or {}).get(entity_id, 0.0)
+                expected += item["reconstructed_breakdown"].get(entity_id, 0.0)
+        return actual, expected
 
     def _get_processed_logs(self, now_dt: datetime) -> list[dict]:
         """Retrieve and pre-process hourly logs for the current day."""
@@ -3259,10 +3134,13 @@ class StatisticsManager:
         return net_final * (minutes_passed / 60.0)
 
     def _is_deviation_unusual(self, deviation_kwh, expected_kwh, obs_count):
-        """Determine if a deviation is statistically unusual.
+        """Is a deviation above its threshold right now?
+
+        The raw test, without memory.  ``_update_unusual_flag`` turns it into
+        the published flag.
 
         Returns:
-            (is_unusual: bool | None, score: float | None, threshold: float | None)
+            (is_over: bool | None, score: float | None, threshold: float | None)
         """
         if obs_count < DEVIATION_MIN_OBSERVATIONS:
             return None, None, None
@@ -3278,8 +3156,45 @@ class StatisticsManager:
         offset = 1.0
         damped_score = abs(deviation_kwh) / (expected_kwh + offset)
 
-        is_unusual = damped_score > threshold
-        return is_unusual, damped_score, threshold
+        return damped_score > threshold, damped_score, threshold
+
+    def _update_unusual_flag(
+        self, entity_id, now, deviation_kwh, is_over, score, threshold
+    ) -> bool:
+        """Advance the unit's unusual flag by one update and return it.
+
+        Raised when the score has stayed above its threshold for
+        ``DEVIATION_FLAG_RAISE_MINUTES``; cleared when it falls below
+        ``DEVIATION_FLAG_CLEAR_RATIO`` of it.  Going from above to below
+        expected is a new deviation and starts over.  ``is_over`` is ``None``
+        when the unit cannot be judged, which clears the flag.
+        """
+        above = deviation_kwh > 0
+        flag = self._unusual_flags.get(entity_id)
+        if flag and flag["above"] != above:
+            flag = None
+
+        if flag and flag["flagged"]:
+            keep = (
+                is_over is not None and threshold is not None
+                and score >= DEVIATION_FLAG_CLEAR_RATIO * threshold
+            )
+        else:
+            keep = bool(is_over)
+        if not keep:
+            self._unusual_flags.pop(entity_id, None)
+            return False
+
+        # A timestamp, not the datetime: subtracting two local datetimes
+        # ignores the hour a clock change adds or removes.
+        now_ts = now.timestamp()
+        if flag is None:
+            flag = self._unusual_flags[entity_id] = {
+                "above": above, "since": now_ts, "flagged": False,
+            }
+        elif now_ts - flag["since"] >= DEVIATION_FLAG_RAISE_MINUTES * 60:
+            flag["flagged"] = True
+        return flag["flagged"]
 
     def compare_periods(
         self, p1_start: date, p1_end: date, p2_start: date, p2_end: date
@@ -3497,6 +3412,10 @@ class StatisticsManager:
             reference_basis=p2_basis,
         )
 
+        for pdata, invalid_days in zip((period1_data, period2_data), analysis["invalid_days"]):
+            if invalid_days:
+                pdata["invalid_days"] = invalid_days
+
         formatter = ExplanationFormatter()
         summary_text = formatter.format_period_comparison(analysis)
 
@@ -3549,14 +3468,41 @@ class StatisticsManager:
             "hybrid_reference_kwh": round(p2_hybrid_kwh, 1)
         }
 
-    def calibrate_inertia(self, days: int = 30, centered_energy_average: bool = False, test_asymmetric: bool = False, test_delta_t_scaling: bool = False, test_exponential_kernel: bool = False) -> dict:
+    def inertia_snapshot(self) -> dict:
+        """The model state :meth:`calibrate_inertia` reads, copied.
+
+        The buckets are learned into, and ``replace_sensor_source`` renames
+        a unit inside the logged hours, so both are copied, not just listed.
+        """
+        model = self.coordinator.model
+        return {
+            "hourly_log": [
+                {
+                    key: dict(value) if isinstance(value, dict) else value
+                    for key, value in entry.items()
+                }
+                for entry in model.hourly_log
+            ],
+            "correlation_data": {
+                key: dict(buckets) for key, buckets in model.correlation_data.items()
+            },
+        }
+
+    def calibrate_inertia(self, days: int = 30, centered_energy_average: bool = False, test_asymmetric: bool = False, test_delta_t_scaling: bool = False, test_exponential_kernel: bool = False, snapshot: dict | None = None) -> dict:
         """Find the ideal thermal inertia profile (1-24 hours) for the house.
 
         Filters history for 'Pure' hours (no aux, no solar, learning enabled).
         Primary result uses the causal exponential decay kernel (tau=1..24h), matching
         the coordinator's runtime model. Gaussian sweep is retained as a comparison.
         Evaluates stability across weeks using the exponential kernel.
+        ``second_memory`` says whether a slower memory acts beside the fast
+        one (inertia_memory.py); diagnostic only.
+
+        ``snapshot`` (:meth:`inertia_snapshot`) lets the fit run in an
+        executor thread without racing the hourly log.
         """
+        if snapshot is None:
+            snapshot = self.inertia_snapshot()
         now = dt_util.now()
         start_date = now - timedelta(days=days)
         start_iso = start_date.isoformat()
@@ -3567,6 +3513,7 @@ class StatisticsManager:
         raw_temps = [] # To calculate effective temperature with sliding window
         raw_kwh = []   # To calculate centered energy average
         pure_logs = []
+        memory_hours = []
 
         total_hours_evaluated = 0
         discarded_reasons = {
@@ -3584,7 +3531,7 @@ class StatisticsManager:
         # weights.  Sorting on the timestamp text misorders the repeated
         # DST fall-back hour.
         timed_logs = []
-        for log in self.coordinator.model.hourly_log:
+        for log in snapshot["hourly_log"]:
             if log["timestamp"] < start_iso:
                 continue
             instant = log_entry_instant(log)
@@ -3600,6 +3547,11 @@ class StatisticsManager:
                 raw_temps.append(None)
                 raw_kwh.append(None)
             raw_temps[slot] = log["temp"]
+            if house_marked_invalid(log):
+                # Its temperature is still history; its energy is not used,
+                # also not as a neighbour in the centered average.
+                discarded_reasons["marked_invalid"] = discarded_reasons.get("marked_invalid", 0) + 1
+                continue
             raw_kwh[slot] = log.get("actual_kwh", 0.0)
 
             # Filtration Criteria ("Pure" hours only)
@@ -3625,6 +3577,7 @@ class StatisticsManager:
                 discarded_reasons["learning_status_exclusion"] += 1
                 continue
 
+            memory_hours.append((slot, dt_util.as_local(instant), log))
             # Store the index in raw_temps so we can calculate the window later
             pure_logs.append({
                 "index": slot,
@@ -3660,12 +3613,13 @@ class StatisticsManager:
                     "solar_interference": discarded_reasons["solar_interference"],
                     "auxiliary_active": discarded_reasons["auxiliary_active"],
                     "learning_status_exclusion": discarded_reasons["learning_status_exclusion"],
+                    **({"marked_invalid": n} if (n := discarded_reasons.get("marked_invalid")) else {}),
                     "total_discarded": total_hours_evaluated - len(pure_logs)
                 }
             }
 
         # 2. Shared kernel evaluation helper (TDD linear regression → R², RMSE)
-        correlation_data = self.coordinator.model.correlation_data
+        correlation_data = snapshot["correlation_data"]
         bp = self.coordinator.balance_point
 
         def _fit_axis(logs: list, eff_of) -> dict | None:
@@ -3887,6 +3841,7 @@ class StatisticsManager:
                 "solar_interference": discarded_reasons["solar_interference"],
                 "auxiliary_active": discarded_reasons["auxiliary_active"],
                 "learning_status_exclusion": discarded_reasons["learning_status_exclusion"],
+                **({"marked_invalid": n} if (n := discarded_reasons.get("marked_invalid")) else {}),
                 "total_discarded": total_hours_evaluated - len(pure_logs)
             },
             "recommended_tau": recommended_tau,
@@ -3984,6 +3939,8 @@ class StatisticsManager:
         result["live_axis_comparison"] = self._compare_live_inertia_axes(
             pure_logs, raw_temps, _fit_axis,
         )
+
+        result["second_memory"] = measure_second_memory(memory_hours, raw_temps, bp)
 
         return result
 
@@ -4099,6 +4056,10 @@ class StatisticsManager:
 
         for log in window_logs:
             total_hours_evaluated += 1
+
+            if house_marked_invalid(log):
+                discarded["marked_invalid"] = discarded.get("marked_invalid", 0) + 1
+                continue
 
             actual_kwh = log.get("actual_kwh", 0.0)
             if actual_kwh <= 0.0:

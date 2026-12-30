@@ -1950,8 +1950,6 @@ def test_rate_limit_respects_solar_coeff_cap(monkeypatch):
     rate-limit math.  Pins that the order-of-operations doesn't allow
     a step to bypass SOLAR_COEFF_CAP.
     """
-    from custom_components.heating_analytics.const import SOLAR_COEFF_CAP
-
     prior_w = SOLAR_COEFF_CAP - 0.1  # near cap
     target_w = SOLAR_COEFF_CAP + 1.0  # would-be target (clamped)
 
@@ -2456,7 +2454,7 @@ async def test_restore_from_post_tobit_backup_restores_state(tmp_path, monkeypat
 
     entry = MagicMock()
     entry.entry_id = "test_entry_restore_state"
-    entry.data = {"energy_sensors": ["sensor.heater1"], "csv_auto_logging": False}
+    entry.data = {"energy_sensors": ["sensor.heater1", "sensor.toshiba", "sensor.mitsubishi"], "csv_auto_logging": False}
 
     post_tobit_backup = {
         "correlation_data": {},

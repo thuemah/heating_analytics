@@ -24,6 +24,7 @@ from custom_components.heating_analytics import (
     SERVICE_APPLY_OBSTRUCTION_GATE,
 )
 from custom_components.heating_analytics.const import DOMAIN
+from tests.helpers import bind_full_log
 
 
 @pytest.fixture
@@ -113,7 +114,7 @@ async def test_handler_multi_window_default_runs_three_passes(mock_entry):
     }
 
     with patch("custom_components.heating_analytics.HeatingDataCoordinator") as mock_coord_cls:
-        coord = mock_coord_cls.return_value
+        coord = bind_full_log(mock_coord_cls.return_value)
         coord.async_config_entry_first_refresh = AsyncMock()
         coord.storage = MagicMock()
         coord.storage.async_load_data = AsyncMock()
@@ -174,7 +175,7 @@ async def test_handler_single_pass_when_days_back_provided(mock_entry):
     }
 
     with patch("custom_components.heating_analytics.HeatingDataCoordinator") as mock_coord_cls:
-        coord = mock_coord_cls.return_value
+        coord = bind_full_log(mock_coord_cls.return_value)
         coord.async_config_entry_first_refresh = AsyncMock()
         coord.storage = MagicMock()
         coord.storage.async_load_data = AsyncMock()
@@ -253,7 +254,7 @@ async def test_handler_unstable_boundary_blocks_suggestion(mock_entry):
         return out
 
     with patch("custom_components.heating_analytics.HeatingDataCoordinator") as mock_coord_cls:
-        coord = mock_coord_cls.return_value
+        coord = bind_full_log(mock_coord_cls.return_value)
         coord.async_config_entry_first_refresh = AsyncMock()
         coord.storage = MagicMock()
         coord.storage.async_load_data = AsyncMock()
@@ -329,7 +330,7 @@ async def test_handler_no_agreement_blocks_suggestion(mock_entry):
         return out
 
     with patch("custom_components.heating_analytics.HeatingDataCoordinator") as mock_coord_cls:
-        coord = mock_coord_cls.return_value
+        coord = bind_full_log(mock_coord_cls.return_value)
         coord.async_config_entry_first_refresh = AsyncMock()
         coord.storage = MagicMock()
         coord.storage.async_load_data = AsyncMock()
@@ -374,7 +375,7 @@ async def test_apply_obstruction_gate_writes_and_saves(mock_entry):
     sensor = "sensor.heater"
 
     with patch("custom_components.heating_analytics.HeatingDataCoordinator") as mock_coord_cls:
-        coord = mock_coord_cls.return_value
+        coord = bind_full_log(mock_coord_cls.return_value)
         coord.async_config_entry_first_refresh = AsyncMock()
         coord.storage = MagicMock()
         coord.storage.async_load_data = AsyncMock()
@@ -419,7 +420,7 @@ async def test_apply_obstruction_gate_dry_run_no_write(mock_entry):
     sensor = "sensor.heater"
 
     with patch("custom_components.heating_analytics.HeatingDataCoordinator") as mock_coord_cls:
-        coord = mock_coord_cls.return_value
+        coord = bind_full_log(mock_coord_cls.return_value)
         coord.async_config_entry_first_refresh = AsyncMock()
         coord.storage = MagicMock()
         coord.storage.async_load_data = AsyncMock()
@@ -463,7 +464,7 @@ async def test_apply_obstruction_gate_rejects_out_of_range(mock_entry):
     sensor = "sensor.heater"
 
     with patch("custom_components.heating_analytics.HeatingDataCoordinator") as mock_coord_cls:
-        coord = mock_coord_cls.return_value
+        coord = bind_full_log(mock_coord_cls.return_value)
         coord.async_config_entry_first_refresh = AsyncMock()
         coord.storage = MagicMock()
         coord.storage.async_load_data = AsyncMock()
@@ -515,7 +516,7 @@ async def test_apply_obstruction_gate_clear_flag_clears_slot(mock_entry):
     sensor = "sensor.heater"
 
     with patch("custom_components.heating_analytics.HeatingDataCoordinator") as mock_coord_cls:
-        coord = mock_coord_cls.return_value
+        coord = bind_full_log(mock_coord_cls.return_value)
         coord.async_config_entry_first_refresh = AsyncMock()
         coord.storage = MagicMock()
         coord.storage.async_load_data = AsyncMock()
@@ -566,7 +567,7 @@ async def test_apply_obstruction_gate_clear_ignores_value(mock_entry):
     sensor = "sensor.heater"
 
     with patch("custom_components.heating_analytics.HeatingDataCoordinator") as mock_coord_cls:
-        coord = mock_coord_cls.return_value
+        coord = bind_full_log(mock_coord_cls.return_value)
         coord.async_config_entry_first_refresh = AsyncMock()
         coord.storage = MagicMock()
         coord.storage.async_load_data = AsyncMock()
@@ -617,7 +618,7 @@ async def test_apply_obstruction_gate_missing_value_and_clear_errors(mock_entry)
     sensor = "sensor.heater"
 
     with patch("custom_components.heating_analytics.HeatingDataCoordinator") as mock_coord_cls:
-        coord = mock_coord_cls.return_value
+        coord = bind_full_log(mock_coord_cls.return_value)
         coord.async_config_entry_first_refresh = AsyncMock()
         coord.storage = MagicMock()
         coord.storage.async_load_data = AsyncMock()

@@ -7,12 +7,19 @@ Verifies:
 - Migration from old leaky-integrator model
 """
 import math
+import random
 import pytest
 from unittest.mock import MagicMock, patch
 from datetime import datetime, timedelta
 
-from custom_components.heating_analytics.const import SOLAR_BATTERY_DECAY
-from custom_components.heating_analytics.diagnostics import DiagnosticsEngine
+from custom_components.heating_analytics.const import (
+    BATTERY_RECOMMENDATION_MIN_T,
+    SOLAR_BATTERY_DECAY,
+)
+from custom_components.heating_analytics.diagnostics import (
+    DiagnosticsEngine,
+    _decay_windows_disagree,
+)
 
 
 class TestBatteryDecayMechanics:
@@ -526,6 +533,74 @@ class TestJointDecayKSweepValidation:
         # ``_make_coord`` is a MagicMock, so an assignment would show up as
         # a plain float replacing the configured one.
         assert cal["current_k"] == 0.0
+
+    def _noisy_log(self, *, seed, true_decay, live_decay):
+        """30 days of varying sun with autocorrelated residuals."""
+        rng = random.Random(seed)
+        log, noise = [], rng.gauss(0, 1)
+        for d in range(1, 31):
+            for entry in self._generate_day(
+                f"2026-04-{d:02d}", true_decay=true_decay, live_decay=live_decay,
+                base_kwh=6.0, peak_solar=3.0 * rng.uniform(0.3, 1.0),
+            ):
+                noise = 0.6 * noise + 0.8 * rng.gauss(0, 1)
+                entry["actual_kwh"] += 0.3 * noise
+                log.append(entry)
+        return log
+
+    def test_a_real_improvement_in_noisy_data_is_recommended(self):
+        """The bar is 2.0, without a penalty for ten independent candidates.
+
+        The penalty put it at 4.15, which this improvement does not reach:
+        the ten candidates are near-copies, and it hid nearly every true
+        recommendation (numbers in ``const.BATTERY_RECOMMENDATION_MIN_T``).
+        """
+        log = self._noisy_log(seed=1, true_decay=0.80, live_decay=0.50)
+        coord = self._make_coord(log, decay=0.50)
+        cal = DiagnosticsEngine(coord).diagnose_solar(days_back=30)["global"][
+            "battery_calibration"
+        ]
+        screen = cal["recommendation_significance"]
+        assert screen["threshold_applied"] == BATTERY_RECOMMENDATION_MIN_T
+        assert BATTERY_RECOMMENDATION_MIN_T < screen["t_statistic"] < 4.0
+        assert cal["recommendation_withheld_reason"] is None
+        assert cal["recommended_decay"] == pytest.approx(0.80, abs=0.05)
+
+    def test_morning_one_step_away_does_not_withhold(self):
+        """Morning says 0.75, evening 0.80; live is 0.50."""
+        log = self._noisy_log(seed=0, true_decay=0.80, live_decay=0.50)
+        coord = self._make_coord(log, decay=0.50)
+        cal = DiagnosticsEngine(coord).diagnose_solar(days_back=30)["global"][
+            "battery_calibration"
+        ]
+        assert cal["morning_recommended_decay"] != cal["recommended_decay"]
+        assert cal["windows_disagree"] is False
+        assert cal["recommendation_withheld_reason"] is None
+
+    @pytest.mark.parametrize(
+        "evening, morning, live, disagree",
+        [
+            (0.80, 0.80, 0.50, False),
+            (0.80, 0.85, 0.50, False),
+            (0.80, 0.75, 0.50, False),
+            (0.80, 0.70, 0.50, True),
+            (0.70, 0.75, 0.80, False),  # halfway: still for the change
+            (0.75, 0.80, 0.80, True),  # the morning prefers the live value
+            (0.75, 0.80, 0.82, True),  # live off the grid
+        ],
+    )
+    def test_when_the_windows_disagree(self, evening, morning, live, disagree):
+        assert _decay_windows_disagree(evening, morning, live) is disagree
+
+    def test_noise_alone_does_not_pass_the_screen(self):
+        """Live decay already right: no log may get a recommendation."""
+        for seed in range(5):
+            log = self._noisy_log(seed=seed, true_decay=0.80, live_decay=0.80)
+            coord = self._make_coord(log, decay=0.80)
+            cal = DiagnosticsEngine(coord).diagnose_solar(days_back=30)["global"][
+                "battery_calibration"
+            ]
+            assert not cal["recommendation_significance"]["significant"], seed
 
     def test_rmse_surface_grid_size(self):
         """Surface covers the 10 decay candidates at the single pinned k.

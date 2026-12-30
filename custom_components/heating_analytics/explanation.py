@@ -4,8 +4,7 @@ Handles impact categorization, causality analysis, and natural language explanat
 """
 from __future__ import annotations
 
-import logging
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional
 
 from .const import (
     DEFAULT_TEMP_EXTREME,
@@ -21,6 +20,7 @@ from .const import (
     DEFAULT_WIND_THRESHOLD,
     DEFAULT_EXTREME_WIND_THRESHOLD,
 )
+from .helpers import INVALID_KEY
 
 # Expected sign of the correlation between a weather delta and the resulting
 # consumption delta, per thermal regime (#1051).
@@ -376,7 +376,6 @@ class WeatherImpactAnalyzer:
             'solar': {'significant': 0, 'moderate': 0}
         }
 
-        contrasts = []
         daily_analysis = []
 
         # Calculate aggregate weather deltas
@@ -579,7 +578,17 @@ class WeatherImpactAnalyzer:
             'daily_analysis': daily_analysis,
             'current_basis': current_basis,
             'reference_basis': reference_basis,
+            'invalid_days': (
+                self._invalid_days(period_days), self._invalid_days(baseline_days)
+            ),
         }
+
+    def _invalid_days(self, days: List[Dict]) -> int:
+        """Days on which the user has marked a unit's readings as wrong."""
+        history = getattr(self.coordinator, "_daily_history", None)
+        if not isinstance(history, dict):
+            return 0
+        return sum(bool((history.get(d.get('date')) or {}).get(INVALID_KEY)) for d in days)
 
     def _increment_driver(self, counts, factor, impact):
         if factor in counts and impact in counts[factor]:
@@ -592,26 +601,11 @@ class ExplanationFormatter:
     def format_behavioral_deviation(self, deviation_kwh: float, deviation_pct: float,
                                     top_contributor: Optional[Dict], weather_impact: Optional[Dict],
                                     guest_impact_kwh: float = 0.0) -> str:
-        """Format behavioral deviation (Actual vs Model) for Deviation Today sensor."""
-        # Guest Mode Explanation Logic
-        # Positive deviation (using more than expected)
-        if deviation_kwh > 0.5 and guest_impact_kwh > 0.5:
-            guest_ratio = guest_impact_kwh / deviation_kwh
+        """Format behavioral deviation (Actual vs Model) for Deviation Today sensor.
 
-            # Dominant guest impact (>50%)
-            if guest_ratio > 0.5:
-                return f"Usage is {deviation_kwh:.1f} kWh higher than expected, primarily due to guest heaters consuming {guest_impact_kwh:.1f} kWh."
-
-            # Significant but not dominant (30-50%)
-            elif guest_ratio > 0.3 and top_contributor:
-                contrib_dev = top_contributor.get('deviation', 0.0)
-                return f"Usage is {deviation_kwh:.1f} kWh higher. Guest heaters account for {guest_impact_kwh:.1f} kWh, with {top_contributor['name']} contributing {contrib_dev:+.1f} kWh."
-
-        # Negative deviation but guest heaters are active
-        elif deviation_kwh < -0.5 and guest_impact_kwh > 0.5:
-            return f"Using {abs(deviation_kwh):.1f} kWh less than expected despite guest heaters consuming {guest_impact_kwh:.1f} kWh - excellent efficiency!"
-
-        # Standard explanation (no significant guest impact)
+        ``deviation_kwh`` does not contain guest use; ``guest_impact_kwh`` is
+        only mentioned.
+        """
         parts = []
 
         # 1. Main Statement
@@ -627,6 +621,10 @@ class ExplanationFormatter:
             contrib_dev = top_contributor.get('deviation', 0.0)
             if contrib_dev > 0.5:
                 parts.append(f"mainly from {top_contributor['name']}")
+
+        # 3. Guest use, which the figures above leave out
+        if guest_impact_kwh > 0.5:
+            parts.append(f"guest heaters used {guest_impact_kwh:.1f} kWh, which is not counted")
 
         return " - ".join(parts)
 
@@ -650,8 +648,25 @@ class ExplanationFormatter:
 
         return summary
 
+    @staticmethod
+    def _invalid_note(this_period: int, reference: int) -> str:
+        """Says that the totals include readings marked as wrong, if they do."""
+        parts = [
+            f"{n} day{'' if n == 1 else 's'} in {name}"
+            for n, name in ((this_period, "this period"), (reference, "the reference"))
+            if n
+        ]
+        if not parts:
+            return ""
+        return f". Meter readings are marked as invalid on {' and '.join(parts)}"
+
     def format_period_comparison(self, analysis: Dict) -> str:
         """Format for Week/Month Comparison sensor (Unified Style)."""
+        note = self._invalid_note(*analysis.get('invalid_days', (0, 0)))
+        summary = self._period_comparison_text(analysis)
+        return summary.rstrip(".") + note if note else summary
+
+    def _period_comparison_text(self, analysis: Dict) -> str:
         delta_kwh = analysis['delta_kwh']
         delta_pct = analysis['delta_pct']
         char = analysis['characterization']
@@ -839,6 +854,11 @@ class ExplanationFormatter:
 
         Deltas are P1 - P2 (positive = current period is higher).
         """
+        return self._comparison_text(comparison) + self._invalid_note(*(
+            comparison.get(p, {}).get("invalid_days", 0) for p in ("period_1", "period_2")
+        ))
+
+    def _comparison_text(self, comparison: Dict) -> str:
         p1 = comparison.get("period_1", {})
         p2 = comparison.get("period_2", {})
         delta_kwh = comparison.get("delta_actual_kwh")

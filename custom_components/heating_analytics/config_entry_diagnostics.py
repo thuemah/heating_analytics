@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections import Counter
 from collections.abc import Callable
 from typing import Any
@@ -78,6 +79,12 @@ async def async_get_config_entry_diagnostics(hass, entry) -> dict[str, Any]:
                 eid: _unit(hass, coordinator, eid) for eid in coordinator.energy_sensors
             },
             "hourly_log": lambda: _hourly_log(coordinator),
+            # Not the note: free text.
+            "invalid_periods": lambda: [
+                {"unit": c.entity_id, "start": c.start.isoformat(),
+                 "end": c.end and c.end.isoformat(), "share": c.share}
+                for c in coordinator._invalid_covers
+            ],
             "daily_history": lambda: _daily_history(coordinator),
             "four_d_readiness": coordinator.evaluate_4d_readiness,
             # diagnose_solar is left out: its replays take too long here.
@@ -92,6 +99,13 @@ async def async_get_config_entry_diagnostics(hass, entry) -> dict[str, Any]:
                 _LOGGER.exception("Diagnostics section '%s' failed", name)
                 # The type only: the message may quote an entity id.
                 result[name] = {"error": type(err).__name__}
+        # Never chosen: there are no files, and nothing is looked for.
+        if coordinator.hourly_archive_known:
+            try:
+                result["hourly_archive"] = await _hourly_archive(coordinator)
+            except Exception as err:  # noqa: BLE001 - see module docstring
+                _LOGGER.exception("Diagnostics section 'hourly_archive' failed")
+                result["hourly_archive"] = {"error": type(err).__name__}
     return _clean(result, aliases)
 
 
@@ -220,6 +234,15 @@ def _hourly_log(coordinator) -> dict:
         # Heating is not logged as a mode, so only the other modes show here.
         "unit_hours": unit_hours,
     }
+
+
+async def _hourly_archive(coordinator) -> dict:
+    summary = await coordinator._archive.async_summary()
+    if summary["write_error"]:
+        # The reason is wanted, but Python quotes the file's path in it, and
+        # that can hold a user name.
+        summary["write_error"] = re.sub(r"['\"].*['\"]", REDACTED, summary["write_error"])
+    return {"chosen": coordinator.hourly_archive_enabled, **summary}
 
 
 def _daily_history(coordinator) -> dict:

@@ -354,6 +354,18 @@ class TestFixFlow:
         assert not flow.hass.config_entries.async_update_entry.called
 
     @pytest.mark.asyncio
+    async def test_the_form_gets_the_numbers_its_text_refers_to(self):
+        from custom_components.heating_analytics import repairs
+
+        flow, _ = self._flow("abc123")
+        issue = MagicMock(translation_placeholders={"hours": "24"})
+        with patch.object(repairs.ir, "async_get") as registry:
+            registry.return_value.async_get_issue.return_value = issue
+            await flow.async_step_confirm()
+        shown = flow.async_show_form.call_args.kwargs["description_placeholders"]
+        assert shown == {"hours": "24"}
+
+    @pytest.mark.asyncio
     async def test_confirming_clears_the_flag_and_reloads(self):
         from custom_components.heating_analytics.const import (
             CONF_EXPERIMENTAL_4D_PRIMARY,

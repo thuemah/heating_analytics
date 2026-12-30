@@ -8,6 +8,19 @@ from homeassistant.const import UnitOfSpeed
 _LOGGER = logging.getLogger(__name__)
 
 
+def unit_unique_ids(entry_id: str, source_entity_id: str) -> dict[str, str]:
+    """Unique ids of the integration's own entities for one energy sensor.
+
+    The one place they are built: replacing a sensor moves these entities to
+    the new source, and an entity whose id is missing here is left behind.
+    """
+    return {
+        "daily": f"{entry_id}_daily_{source_entity_id}",
+        "lifetime": f"{entry_id}_lifetime_{source_entity_id}",
+        "mode": f"{entry_id}_{source_entity_id}_mode",
+    }
+
+
 def convert_speed_to_ms(value: float, unit: str | None) -> float:
     """Convert speed to m/s."""
     if not unit:
@@ -159,7 +172,8 @@ def hour_had_any_aux(entry: dict) -> bool:
 # Deliberately an explicit set, not a ``startswith("skipped_")`` prefix:
 # ``skipped_global_saturation`` only skips the *global* base write — per-unit
 # learning (solar NLMS included) still runs on those hours, and they are the
-# right-censored rows Tobit exists to use.
+# right-censored rows Tobit exists to use.  ``paused_missing_sensor`` is left
+# out for the same reason: the units that did report learn as usual.
 _UNIT_LEARNING_SKIPPED_STATUSES = {
     "disabled": "learning_disabled",
     "skipped_no_data": "learning_no_data",
@@ -237,6 +251,63 @@ def unit_learning_skip_reason(
         if aux_affected_entities is None or entity_id in aux_affected_entities:
             return "post_aux_cooldown"
     return None
+
+
+# Every field of an hourly-log entry that names units.
+_LOG_ENTRY_UNIT_MAPS = (
+    "unit_breakdown",
+    "unit_expected_breakdown",
+    "unit_expected_base",
+    "unit_modes",
+)
+_LOG_ENTRY_UNIT_LISTS = (
+    "units_reporting",
+    "solar_dominant_entities",
+    "aux_cooldown_entities",
+)
+
+
+def rename_unit_in_log_entry(entry: dict, old: str, new: str) -> None:
+    """Give a unit its new entity id in one hourly-log entry.
+
+    Every per-unit field, not just the energy breakdowns: replays and
+    offline fits resolve the unit's mode, its reporting, shutdown and
+    cooldown state from the same entry, and a field left on the old id
+    silently reads as "heating, not shut down, not in cooldown, not
+    reporting" for the new one.  Used on the live log and on archived hours.
+    """
+    for field in _LOG_ENTRY_UNIT_MAPS:
+        values = entry.get(field)
+        if isinstance(values, dict) and old in values:
+            values[new] = values.pop(old)
+    for field in _LOG_ENTRY_UNIT_LISTS:
+        values = entry.get(field)
+        if isinstance(values, list) and old in values:
+            entry[field] = [new if v == old else v for v in values]
+
+
+# ``{entity_id: share of the house}`` on hourly-log entries and daily_history
+# days with units whose readings the user has marked as wrong.  Derived; see
+# invalid_periods.py.
+INVALID_KEY = "invalid"
+
+
+def unit_marked_invalid(entry: dict, entity_id: str) -> bool:
+    """Has the user marked the unit's readings that hour or day as wrong?"""
+    return entity_id in (entry.get(INVALID_KEY) or ())
+
+
+def house_marked_invalid(entry: dict) -> bool:
+    """Is the house's metered total that hour or day too wrong to use?
+
+    True when units holding ``GLOBAL_LEARNING_MISSING_SHARE`` of the house
+    are marked as wrong.  For whatever fits or judges the metered total
+    itself; what the global model learns from is :func:`global_learning_paused`.
+    """
+    from .const import GLOBAL_LEARNING_MISSING_SHARE
+
+    marked = entry.get(INVALID_KEY)
+    return bool(marked) and sum(marked.values()) >= GLOBAL_LEARNING_MISSING_SHARE - 1e-9
 
 
 def _entry_reporting_units(entry: dict) -> set[str]:
@@ -338,7 +409,12 @@ def unit_hour_reported_kwh(
 
     ``instant`` is the entry's :func:`log_entry_instant`, for callers that
     already computed it.
+
+    An hour the user has marked as wrong for the unit (invalid_periods.py)
+    is read as not reported.
     """
+    if unit_marked_invalid(entry, entity_id):
+        return None
     breakdown = entry.get("unit_breakdown")
     if not isinstance(breakdown, dict):
         return None
@@ -359,6 +435,125 @@ def unit_hour_reported_kwh(
     if instant is None or instant < first:
         return None
     return 0.0
+
+
+def global_learning_paused(entry: dict, energy_sensors, unmetered=()) -> bool:
+    """Is too much of the hour's consumption missing for the global model?
+
+    True when the units that did not report hold at least
+    ``GLOBAL_LEARNING_MISSING_SHARE`` of the house's expected base that hour.
+    Counted over the configured ``energy_sensors`` in a mode the global model
+    learns from; a unit without a learned base can never pause.
+
+    The house is the larger of those units' summed ``unit_expected_base``
+    and the global base (``model_base_before``).  The sum alone is too small
+    when a unit has no learned base of its own — the Track C MPC unit never
+    learns one — and a small sensor would then pause the whole house.
+
+    The one decision for live learning, which passes the fields the hour is
+    about to be logged with, and for every reader of the log.  Not read from
+    ``learning_status``: daily learning logs ``disabled_global_only``
+    whatever reported, and a sensor since removed from the configuration no
+    longer counts.  Entries without ``units_reporting`` or
+    ``unit_expected_base`` are never paused.
+
+    ``unmetered``: sensors whose own meter does not feed the global model
+    (``observation.unmetered_sensors``); they count as reporting.
+
+    A unit whose readings are marked as wrong (invalid_periods.py) counts as
+    not reporting, and its share of the house decides as well: the logged
+    expected base is missing on older hours, and learned from the wrong
+    readings on the others.
+    """
+    from .const import (
+        GLOBAL_LEARNING_MISSING_SHARE,
+        MODE_HEATING,
+        MODES_EXCLUDED_FROM_GLOBAL_LEARNING,
+    )
+
+    modes = entry.get("unit_modes") or {}
+    marked = {
+        sid: share for sid, share in (entry.get(INVALID_KEY) or {}).items()
+        if sid not in unmetered
+        and modes.get(sid, MODE_HEATING) not in MODES_EXCLUDED_FROM_GLOBAL_LEARNING
+    }
+    if marked and sum(marked.values()) >= GLOBAL_LEARNING_MISSING_SHARE - 1e-9:
+        return True
+    reporting = entry.get("units_reporting")
+    expected_base = entry.get("unit_expected_base")
+    if not isinstance(reporting, (list, tuple)) or not isinstance(expected_base, dict):
+        return False
+    total = missing = 0.0
+    for sid in energy_sensors:
+        if modes.get(sid, MODE_HEATING) in MODES_EXCLUDED_FROM_GLOBAL_LEARNING:
+            continue
+        base = max(0.0, finite_float(expected_base.get(sid)) or 0.0)
+        total += base
+        if (sid not in reporting and sid not in unmetered) or sid in marked:
+            missing += base
+    total = max(total, finite_float(entry.get("model_base_before")) or 0.0)
+    # The tolerance keeps an exact 10 % on the paused side (0.3 / 3.0 < 0.1).
+    return total > 0.0 and missing >= GLOBAL_LEARNING_MISSING_SHARE * total - 1e-9
+
+
+def guest_model_weight(
+    hourly_log: list[dict], entity_id: str, temp_key: str | None, before: datetime
+) -> float:
+    """How much of a guest unit the global model contains, from 0 to 1.
+
+    The global model learns the total of the units in use, so it holds a
+    unit only as far as the unit is normally one of them: a heat pump that
+    heats every day is fully in it, a heater that is Off except when there
+    are guests is not in it at all.  The weight is the share of the hours
+    outside guest mode in which the unit was in a mode the model learns from.
+
+    Counted at similar temperatures (``GUEST_WEIGHT_TEMP_BAND``), since a
+    unit may be in use only when it is cold; over all hours when there are
+    too few of them, and 0 when there are none.  Only hours before
+    ``before`` (a UTC instant) count.  An hour without ``unit_modes`` (CSV
+    import) says nothing about the unit and is skipped.
+    """
+    from .const import (
+        GUEST_MODES,
+        GUEST_WEIGHT_MIN_HOURS,
+        GUEST_WEIGHT_TEMP_BAND,
+        MODE_HEATING,
+        MODES_EXCLUDED_FROM_GLOBAL_LEARNING,
+    )
+
+    # The log is in time order, so only its tail can be too new.
+    end = len(hourly_log)
+    while end:
+        instant = log_entry_instant(hourly_log[end - 1])
+        if instant is not None and instant < before:
+            break
+        end -= 1
+
+    def as_int(key):
+        try:
+            return int(key)
+        except (TypeError, ValueError):
+            return None
+
+    target = as_int(temp_key)
+    hours = learned = near_hours = near_learned = 0
+    for entry in hourly_log[:end]:
+        modes = entry.get("unit_modes")
+        if not isinstance(modes, dict):
+            continue
+        mode = modes.get(entity_id, MODE_HEATING)
+        if mode in GUEST_MODES:
+            continue
+        in_model = mode not in MODES_EXCLUDED_FROM_GLOBAL_LEARNING
+        hours += 1
+        learned += in_model
+        temp = as_int(entry.get("temp_key"))
+        if None not in (target, temp) and abs(temp - target) <= GUEST_WEIGHT_TEMP_BAND:
+            near_hours += 1
+            near_learned += in_model
+    if near_hours >= GUEST_WEIGHT_MIN_HOURS:
+        return near_learned / near_hours
+    return learned / hours if hours else 0.0
 
 
 def daily_energy_is_unit_attributed(entry: dict) -> bool:
@@ -402,6 +597,21 @@ REGIME_SPLIT_KEYS = (
 )
 
 
+def update_day_summary(day: dict, agg: dict) -> None:
+    """Put a new ``aggregate_logs`` result in a ``daily_history`` day.
+
+    Keeps what the hours cannot tell and midnight added: the Track C
+    distribution, the indoor temperature, which track learned the day.
+    """
+    day.update(agg)
+    if "regime_heating_kwh" not in agg:
+        # The hours cannot support a split (imported rows without a per-unit
+        # breakdown); drop one stored earlier rather than leave it
+        # describing different data.
+        for key in REGIME_SPLIT_KEYS:
+            day.pop(key, None)
+
+
 def unit_day_energy(entry: dict, entity_id: str) -> tuple[float, float] | None:
     """A unit's ``(heating_kwh, cooling_kwh)`` on a ``daily_history`` day.
 
@@ -413,9 +623,12 @@ def unit_day_energy(entry: dict, entity_id: str) -> tuple[float, float] | None:
     has no cooling, so every unit's breakdown is heating energy.  ``None``
     when the day cannot say — no split, energy in OFF / DHW / cooling on a
     day without the per-unit split, or a breakdown that does not account
-    for the day's energy (CSV import).
+    for the day's energy (CSV import) — or when the user has marked the
+    unit's readings as wrong on part of it.
     """
     if not isinstance(entry, dict) or not daily_energy_is_unit_attributed(entry):
+        return None
+    if unit_marked_invalid(entry, entity_id):
         return None
     heating = entry.get("unit_heating_kwh")
     cooling = entry.get("unit_cooling_kwh")
@@ -571,6 +784,20 @@ def vector_slot_hours(vectors) -> list[int]:
             if math.isfinite(value) and value >= 1:
                 out[i] = int(round(value))
     return out
+
+
+def summary_hours(day: str, summary) -> int:
+    """How many hours of ``day`` its daily summary covers (0: unknown).
+
+    Never more than the day has: imports before 1.3.18 could count an hour
+    twice, and the right hours must be able to replace such a summary.
+    """
+    vectors = summary.get("hourly_vectors") if isinstance(summary, dict) else None
+    temps = vectors.get("temp") if isinstance(vectors, dict) else None
+    if not isinstance(temps, list):
+        return 0
+    hours = sum(n for n, temp in zip(vector_slot_hours(vectors), temps) if temp is not None)
+    return min(hours, local_day_hours(date.fromisoformat(day)))
 
 
 def daily_tdd_at_balance_point(entry: dict, balance_point: float) -> float:

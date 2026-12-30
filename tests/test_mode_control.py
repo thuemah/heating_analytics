@@ -62,22 +62,22 @@ async def test_solar_interaction_with_modes(mock_coordinator):
 
     # Test HEATING: Impact reduces consumption
     # 10 - 2 = 8
-    result_heating = real_solar.apply_correction(base_kwh, solar_impact, MODE_HEATING)
+    result_heating = real_solar.calculate_saturation(base_kwh, solar_impact, MODE_HEATING)[2]
     assert result_heating == 8.0
 
     # Test COOLING: Impact increases consumption
     # 10 + 2 = 12
-    result_cooling = real_solar.apply_correction(base_kwh, solar_impact, MODE_COOLING)
+    result_cooling = real_solar.calculate_saturation(base_kwh, solar_impact, MODE_COOLING)[2]
     assert result_cooling == 12.0
 
     # Test OFF: Zero Baseline
     # 0
-    result_off = real_solar.apply_correction(base_kwh, solar_impact, MODE_OFF)
+    result_off = real_solar.calculate_saturation(base_kwh, solar_impact, MODE_OFF)[2]
     assert result_off == 0.0
 
     # Test Clamping (Heating)
     # 1.0 - 2.0 = -1.0 -> 0.0
-    result_clamped = real_solar.apply_correction(1.0, 2.0, MODE_HEATING)
+    result_clamped = real_solar.calculate_saturation(1.0, 2.0, MODE_HEATING)[2]
     assert result_clamped == 0.0
 
 @pytest.mark.asyncio

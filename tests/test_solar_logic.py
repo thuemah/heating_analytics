@@ -139,29 +139,29 @@ async def test_process_hourly_data_solar_logic(mock_coordinator):
 
 
 
-def test_apply_correction_float_input(calculator):
-    """Test apply_correction with float input (derived mode)."""
+def test_saturation_net_float_input(calculator):
+    """Test the net demand from calculate_saturation with float input (derived mode)."""
     # 1. Heating Mode (Temp 10 < BP 15)
     # Base 10, Impact 2. Should subtract. Result 8.
-    assert calculator.apply_correction(10.0, 2.0, 10.0) == 8.0
+    assert calculator.calculate_saturation(10.0, 2.0, 10.0)[2] == 8.0
 
     # 2. Cooling Mode (Temp 20 > BP 15)
     # Base 10, Impact 2. Should add. Result 12.
-    assert calculator.apply_correction(10.0, 2.0, 20.0) == 12.0
+    assert calculator.calculate_saturation(10.0, 2.0, 20.0)[2] == 12.0
 
     # 3. Clamping (Heating)
     # Base 1, Impact 2. Result -1 -> 0.
-    assert calculator.apply_correction(1.0, 2.0, 10.0) == 0.0
+    assert calculator.calculate_saturation(1.0, 2.0, 10.0)[2] == 0.0
 
-def test_apply_correction_str_input(calculator):
-    """Test apply_correction with string input (explicit mode)."""
+def test_saturation_net_str_input(calculator):
+    """Test the net demand from calculate_saturation with string input (explicit mode)."""
     # 1. HEATING
-    assert calculator.apply_correction(10.0, 2.0, MODE_HEATING) == 8.0
+    assert calculator.calculate_saturation(10.0, 2.0, MODE_HEATING)[2] == 8.0
 
     # 2. COOLING
-    assert calculator.apply_correction(10.0, 2.0, MODE_COOLING) == 12.0
+    assert calculator.calculate_saturation(10.0, 2.0, MODE_COOLING)[2] == 12.0
 
     # 3. UNKNOWN (e.g. OFF)
     # Should return base unchanged
-    assert calculator.apply_correction(10.0, 2.0, "unknown_mode") == 10.0
+    assert calculator.calculate_saturation(10.0, 2.0, "unknown_mode")[2] == 10.0
 

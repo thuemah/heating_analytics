@@ -1,12 +1,14 @@
 """Test storage corruption resilience."""
+import json
 from unittest.mock import MagicMock, patch, AsyncMock
 import pytest
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from custom_components.heating_analytics.storage import StorageManager
 
 @pytest.mark.asyncio
-async def test_load_data_corrupted_json(hass: HomeAssistant):
-    """Test loading data when JSON is corrupted."""
+async def test_a_store_that_cannot_be_read_stops_the_setup(hass: HomeAssistant):
+    """Going on would start empty, and the next save would erase the history."""
     coordinator = MagicMock()
     # Mock hass manually as the fixture is behaving as async_generator in this context (weird pytest interaction)
     # or just use MagicMock for hass completely to avoid fixture complexity for unit test.
@@ -20,13 +22,9 @@ async def test_load_data_corrupted_json(hass: HomeAssistant):
 
         storage = StorageManager(coordinator)
 
-        # Run load
-        await storage.async_load_data()
-
-        # Should catch exception and notify
-        notify.async_create.assert_called_once()
-        assert notify.async_create.call_args[0][0] is mock_hass
-        assert "Heating Analytics: Data Load Error" in notify.async_create.call_args[1]["title"]
+        with pytest.raises(UpdateFailed, match="nothing is changed.*Corrupted JSON"):
+            await storage.async_load_data()
+        notify.async_create.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -109,3 +107,94 @@ async def test_load_invalid_types(hass: HomeAssistant):
 
         # Should remain empty dict (default) because list is rejected
         assert coordinator._correlation_data == {}
+
+
+# --- Part of the stored state cannot be used --------------------------------
+
+
+@pytest.fixture
+def broken(hass, tmp_path):
+    """A coordinator whose storage file has 48 hours and one unusable field."""
+    from tests.archive_helpers import clock, make_coordinator, make_log
+
+    log = make_log(2)
+    stored = {
+        "correlation_data": {"0": {"normal": 1.0}},
+        "hourly_log": log,
+        "daily_history": {"2026-12-20": {"kwh": 40.0, "temp": 1.0}},
+        "solar_optimizer_data": 5,  # read before the history
+    }
+    path = tmp_path / "store"
+    path.write_text(json.dumps({"version": 10, "key": "x", "data": stored}))
+    coord = make_coordinator(hass, tmp_path, [], archive=None)
+    coord.storage._store.path = str(path)
+    coord.storage._store.async_load = AsyncMock(return_value=json.loads(json.dumps(stored)))
+    coord.storage._validate_external_path = str
+    with clock(), patch("custom_components.heating_analytics.storage.persistent_notification") as notify:
+        yield coord, path, log, notify
+
+
+async def test_the_file_is_kept_and_can_be_restored(broken, tmp_path):
+    coord, path, log, notify = broken
+    await coord.storage.async_load_data()
+    assert coord._hourly_log == []  # lost to this run, and to the next save
+    [copy] = tmp_path.glob("heating_analytics_load_error_2026-12-26_*.json")
+    assert copy.read_bytes() == path.read_bytes()
+    assert str(copy) in notify.async_create.call_args[1]["message"]
+
+    # Another start the same day does not replace it with what is left.
+    path.write_text("{}")
+    await coord.storage.async_load_data()
+    assert len(list(tmp_path.glob("heating_analytics_load_error_*"))) == 1
+    assert copy.read_bytes() != path.read_bytes()
+
+    content = json.loads(copy.read_text())
+    content["data"]["solar_optimizer_data"] = {}
+    copy.write_text(json.dumps(content))
+    await coord.async_restore_data(str(copy))
+    assert coord._hourly_log == log
+    assert coord._daily_history["2026-12-20"]["kwh"] == 40.0
+
+
+async def test_without_a_copy_the_setup_stops(broken):
+    coord, _path, _log, notify = broken
+    with patch("custom_components.heating_analytics.storage.shutil.copy2", side_effect=OSError("disk full")):
+        with pytest.raises(UpdateFailed, match="disk full"):
+            await coord.storage.async_load_data()
+    notify.async_create.assert_not_called()
+
+
+# --- Ids that are no sensor any more ----------------------------------------
+
+
+@pytest.mark.parametrize(("stored", "used"), [
+    (["sensor.heater", "sensor.gone"], {"sensor.heater"}),
+    (["sensor.gone"], set()),  # automatic, not "nobody"
+])
+async def test_the_tobit_list_drops_sensors_that_are_gone(hass, tmp_path, stored, used):
+    from tests.archive_helpers import make_coordinator
+
+    coord = make_coordinator(hass, tmp_path, [])
+    coord.storage._store.async_load = AsyncMock(return_value={
+        "correlation_data": {"0": {"normal": 1.0}}, "_tobit_default_applied": True,
+        "experimental_tobit_live_learner": True, "tobit_live_entities": stored,
+    })
+    await coord.storage.async_load_data()
+    assert coord._tobit_live_entities == used
+
+
+async def test_the_tobit_service_refuses_an_unknown_sensor(hass, tmp_path, monkeypatch):
+    import custom_components.heating_analytics as integration
+    from tests.archive_helpers import make_coordinator
+
+    coord = make_coordinator(hass, tmp_path, [])
+    coord.storage._store.async_save = AsyncMock()
+    monkeypatch.setattr(integration, "ServiceValidationError", LookupError)
+    monkeypatch.setattr(integration, "_get_target_coordinator", lambda *_: coord)
+    call = MagicMock(data={"entities": ["sensor.heater", "sensor.gone"]})
+    with pytest.raises(LookupError, match="sensor.gone"):
+        await integration.handle_set_tobit_live_entities(hass, call)
+    assert coord._tobit_live_entities == frozenset()
+    call.data["entities"].pop()
+    await integration.handle_set_tobit_live_entities(hass, call)
+    assert coord._tobit_live_entities == {"sensor.heater"}

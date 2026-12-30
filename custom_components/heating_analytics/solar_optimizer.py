@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import math
 
 from .const import (
     RECOMMENDATION_MAXIMIZE_SOLAR,

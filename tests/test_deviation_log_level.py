@@ -12,18 +12,18 @@ install — 63 % of all WARNING/ERROR output.  Same failure shape as the
 battery verdict strings: a user-visible decision with nothing pinning it,
 so it could drift without breaking anything.
 
-What this file does NOT claim: that the underlying oscillation is fixed.
-``_is_deviation_unusual`` is still a bare ``score > threshold``, so
-``unusual`` flips in the sensor attribute exactly as it did in the log.
-That is tracked separately; these tests pin only where the line goes.
+When the flag itself is raised and cleared is covered by
+``test_deviation_flag.py``; these tests pin where the line goes.
 """
 from __future__ import annotations
 
 import logging
-from unittest.mock import MagicMock
+from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from custom_components.heating_analytics.const import DEVIATION_FLAG_RAISE_MINUTES
 from custom_components.heating_analytics.statistics import StatisticsManager
 
 ENTITY = "sensor.heater1"
@@ -57,11 +57,23 @@ def _manager_with_unusual_deviation(*, cooldown=False, unusual=True):
     return mgr
 
 
+def _run_past_dwell(mgr):
+    """Update every minute until the flag may be raised, and five more."""
+    start = datetime(2026, 7, 28, 12, 0, tzinfo=timezone.utc)
+    for minute in range(DEVIATION_FLAG_RAISE_MINUTES + 6):
+        with patch(
+            "custom_components.heating_analytics.statistics.dt_util.now",
+            return_value=start + timedelta(minutes=minute),
+        ):
+            breakdown = mgr.calculate_deviation_breakdown()
+    return breakdown
+
+
 def test_an_unusual_deviation_emits_no_warning(caplog):
     """The regression guard: this line must never be operator-facing."""
     mgr = _manager_with_unusual_deviation()
     with caplog.at_level(logging.DEBUG, logger=STATS_LOGGER):
-        breakdown = mgr.calculate_deviation_breakdown()
+        breakdown = _run_past_dwell(mgr)
 
     assert breakdown[0]["unusual"] is True, "fixture must flag the deviation"
     warnings = [
@@ -75,10 +87,10 @@ def test_an_unusual_deviation_emits_no_warning(caplog):
 
 
 def test_the_notice_is_still_emitted_at_debug(caplog):
-    """Moved, not deleted.  It is still useful when debugging this component."""
+    """Once per episode, not once per minute."""
     mgr = _manager_with_unusual_deviation()
     with caplog.at_level(logging.DEBUG, logger=STATS_LOGGER):
-        mgr.calculate_deviation_breakdown()
+        _run_past_dwell(mgr)
 
     debug = [
         r for r in caplog.records
@@ -88,15 +100,10 @@ def test_the_notice_is_still_emitted_at_debug(caplog):
 
 
 def test_the_measurement_still_reaches_the_sensor(caplog):
-    """The channel the changelog points automations at must carry the data.
-
-    Score and threshold in particular: users are told to compare those
-    with a margin of their own rather than key on the boolean, so they
-    have to be present and numeric.
-    """
+    """The channel automations read must carry the data."""
     mgr = _manager_with_unusual_deviation()
     with caplog.at_level(logging.DEBUG, logger=STATS_LOGGER):
-        row = mgr.calculate_deviation_breakdown()[0]
+        row = _run_past_dwell(mgr)[0]
 
     assert row["unusual"] is True
     assert row["deviation_score"] == pytest.approx(0.415)
@@ -111,7 +118,7 @@ def test_cooldown_suppression_still_suppresses(caplog):
     """Pre-existing behaviour, unchanged by the level move."""
     mgr = _manager_with_unusual_deviation(cooldown=True)
     with caplog.at_level(logging.DEBUG, logger=STATS_LOGGER):
-        mgr.calculate_deviation_breakdown()
+        _run_past_dwell(mgr)
 
     assert not [r for r in caplog.records if "Unusual Deviation" in r.message]
 
@@ -119,6 +126,6 @@ def test_cooldown_suppression_still_suppresses(caplog):
 def test_nothing_is_logged_when_the_deviation_is_ordinary(caplog):
     mgr = _manager_with_unusual_deviation(unusual=False)
     with caplog.at_level(logging.DEBUG, logger=STATS_LOGGER):
-        mgr.calculate_deviation_breakdown()
+        _run_past_dwell(mgr)
 
     assert not [r for r in caplog.records if "Unusual Deviation" in r.message]

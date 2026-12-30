@@ -98,7 +98,7 @@ from __future__ import annotations
 import bisect
 import copy
 import math
-from datetime import date, datetime, time, timedelta, timezone, tzinfo
+from datetime import date, timedelta
 
 from homeassistant.util import dt as dt_util
 
@@ -132,6 +132,7 @@ from .const import (
 from .helpers import (
     daily_energy_is_unit_attributed,
     local_day_hours,
+    house_marked_invalid,
     unit_day_energy,
     vector_slot_hours,
 )
@@ -362,6 +363,11 @@ def collect_days(coordinator, daily_history: dict, today: date,
             continue
         if not daily_energy_is_unit_attributed(entry):
             discarded["unattributed_energy"] += 1
+            continue
+        # With ``units`` each unit is fitted alone, and only the marked one
+        # is left out (``unit_day_energy``).
+        if units is None and house_marked_invalid(entry):
+            discarded["marked_invalid"] = discarded.get("marked_invalid", 0) + 1
             continue
         n = len(temps)
         day_hours = local_day_hours(d)

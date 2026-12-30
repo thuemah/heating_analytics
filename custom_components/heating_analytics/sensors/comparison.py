@@ -17,12 +17,12 @@ import calendar
 from ..helpers import get_last_year_iso_date
 
 from homeassistant.components.sensor import SensorStateClass
-from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, UnitOfEnergy
+from homeassistant.const import UnitOfEnergy
+from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
 
 from ..const import (
     ATTR_ENERGY_TODAY,
-    ATTR_PREDICTED,
     ATTR_SOLAR_PREDICTED,
     ATTR_TEMP_ACTUAL_TODAY,
     ATTR_WIND_ACTUAL_TODAY,
@@ -103,16 +103,14 @@ class HeatingModelComparisonBaseSensor(HeatingAnalyticsBaseSensor):
         else:
             # Defer the cold-path build until startup congestion has passed.
             # The sensor reports unknown until the first snapshot lands.
-            self.async_on_remove(
-                self.hass.bus.async_listen_once(
-                    EVENT_HOMEASSISTANT_STARTED, self._on_hass_started
-                )
-            )
+            # Not async_listen_once: that listener is gone once it has fired,
+            # and removing it again at a reload logs an error.
+            self.async_on_remove(async_at_started(self.hass, self._on_hass_started))
 
-    async def _on_hass_started(self, _event) -> None:
-        # Must be async: the event bus runs plain sync listeners as executor
+    async def _on_hass_started(self, _hass) -> None:
+        # Must be async: Home Assistant runs plain sync functions as executor
         # jobs, and _schedule_snapshot_refresh uses loop-only APIs.  A
-        # coroutine listener is scheduled on the event loop.
+        # coroutine function is scheduled on the event loop.
         self._schedule_snapshot_refresh()
 
     def _handle_coordinator_update(self) -> None:
@@ -323,24 +321,13 @@ class HeatingModelComparisonBaseSensor(HeatingAnalyticsBaseSensor):
         days_so_far = days_past + 1
         ly_days_so_far = min(days_so_far, ly_total_days)
 
-        # --- 2. TODAY DATA (DYNAMIC) ---
-        # Guard against None coordinator.data
         if self.coordinator.data is None:
             _LOGGER.warning("coordinator.data is None in _calculate_period_stats")
-            model_today = 0.0
-            solar_today = 0.0
-            temp_today = None
-            wind_today = None
-        else:
-            model_today = self.coordinator.data.get(ATTR_PREDICTED, 0.0)
-            solar_today = self.coordinator.data.get(ATTR_SOLAR_PREDICTED, 0.0)
-            temp_today = self.coordinator.data.get(ATTR_TEMP_ACTUAL_TODAY)
-            wind_today = self.coordinator.data.get(ATTR_WIND_ACTUAL_TODAY)
 
         model_last_total = model_last_so_far + model_last_remaining
         solar_last_total = solar_last_so_far + solar_last_remaining
 
-        # --- 3. AGGREGATE WEATHER STATS ---
+        # --- 2. AGGREGATE WEATHER STATS ---
         # Last Year Average (Full Period)
         ly_days_remaining = ly_total_days - ly_days_so_far
         ly_avg_temp = weighted_avg(temp_last_so_far, ly_days_so_far, temp_last_remaining, ly_days_remaining)
@@ -358,7 +345,7 @@ class HeatingModelComparisonBaseSensor(HeatingAnalyticsBaseSensor):
         curr_avg_temp = sum(temps) / len(temps) if temps else None
         curr_avg_wind = sum(winds) / len(winds) if winds else None
 
-        # --- 4. FINALIZE CURRENT PERIOD TOTAL ---
+        # --- 3. FINALIZE CURRENT PERIOD TOTAL ---
         # USE HYBRID PROJECTION FOR ALL PERIODS (Generalized)
         # Note: total_days_in_period is passed correctly by subclasses, including correct month length
         model_curr_total, solar_curr_total = self.coordinator.statistics.calculate_hybrid_projection(start_date, end_date)
@@ -862,7 +849,7 @@ class HeatingModelComparisonMonthSensor(HeatingModelComparisonBaseSensor):
         _month_key = f"{year}-{month:02d}"
         if w_stats["ref_temp"] is None and _month_key not in _WARNED_MONTHS:
             _WARNED_MONTHS.add(_month_key)
-            _LOGGER.warning(f"Missing historical data for month comparison, summary may be inaccurate.")
+            _LOGGER.warning("Missing historical data for month comparison, summary may be inaccurate.")
 
         # Calculate hybrid projection totals for comparison
         # Current: Actual (past) + Budget (today) + Forecast (future)

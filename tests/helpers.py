@@ -78,13 +78,39 @@ class CoordinatorModelMixin:
         return ModelProxy(self)
 
 
+def bind_full_log(coordinator):
+    """Give a mock coordinator the real log reader, without the archive."""
+    import types
+
+    from custom_components.heating_analytics.coordinator import HeatingDataCoordinator
+
+    coordinator.hourly_archive_enabled = False
+    coordinator.async_on_full_log = types.MethodType(
+        HeatingDataCoordinator.async_on_full_log, coordinator
+    )
+    return coordinator
+
+
+def bind_trim(coordinator, max_entries: int = 2160):
+    """Give a mock coordinator the real retention, in days."""
+    import types
+
+    from custom_components.heating_analytics.coordinator import HeatingDataCoordinator
+
+    coordinator._hourly_log_max_entries = max_entries
+    coordinator.async_trim_hourly_log = types.MethodType(
+        HeatingDataCoordinator.async_trim_hourly_log, coordinator
+    )
+    return coordinator
+
+
 def bind_inertia_axis(coordinator, tau: float = 4.0):
     """Give a mock coordinator the real inertia axis used by replays.
 
     Sets ``inertia_tau`` / ``inertia_weights`` as the coordinator builds
     them and binds the real ``_entries_on_current_axis``, so retrain and the
     solar replay re-key entries exactly as in production instead of calling
-    a MagicMock.
+    a MagicMock.  Includes the log reader (``bind_full_log``) they go through.
     """
     import types
 
@@ -98,4 +124,4 @@ def bind_inertia_axis(coordinator, tau: float = 4.0):
     coordinator._entries_on_current_axis = types.MethodType(
         HeatingDataCoordinator._entries_on_current_axis, coordinator
     )
-    return coordinator
+    return bind_full_log(coordinator)

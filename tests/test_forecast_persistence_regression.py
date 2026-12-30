@@ -9,6 +9,7 @@ from custom_components.heating_analytics.storage import StorageManager
 @pytest.fixture
 def mock_hass():
     hass = MagicMock()
+    hass.async_add_executor_job = AsyncMock(return_value=[])
     hass.config.units.is_metric = True
     return hass
 

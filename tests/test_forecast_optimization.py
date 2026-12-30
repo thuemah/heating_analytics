@@ -32,7 +32,6 @@ class TestForecastOptimization(unittest.TestCase):
         # Mock Helper methods
         self.coordinator._calculate_inertia_temp = MagicMock(return_value=10.0)
         self.coordinator._get_cloud_coverage = MagicMock(return_value=50.0)
-        self.coordinator._get_partial_log_for_current_hour = MagicMock(return_value=None)
 
         # Mock weather entity state lookup
         weather_state = MagicMock()

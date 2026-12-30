@@ -20,7 +20,6 @@ def logic_coordinator(mock_coordinator):
     mock_coordinator._get_predicted_kwh = HeatingDataCoordinator._get_predicted_kwh.__get__(mock_coordinator)
     mock_coordinator._get_aux_impact_kw = HeatingDataCoordinator._get_aux_impact_kw.__get__(mock_coordinator)
     mock_coordinator._get_predicted_kwh_per_unit = HeatingDataCoordinator._get_predicted_kwh_per_unit.__get__(mock_coordinator)
-    mock_coordinator._get_aux_impact_kw_per_unit = HeatingDataCoordinator._get_aux_impact_kw_per_unit.__get__(mock_coordinator)
 
     # Solar needs a real instance attached for its tests
     mock_coordinator.solar = SolarCalculator(mock_coordinator)

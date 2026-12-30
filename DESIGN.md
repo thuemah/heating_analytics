@@ -77,7 +77,7 @@ The observation → learning pipeline communicates through explicit typed contra
 7.  **StorageManager (`storage.py`):**
     *   **Role:** The Librarian.
     *   **Duty:** Handles JSON persistence, schema migrations (e.g., HDD -> TDD), backfilling missing metadata, and validation of every file path a service or the CSV log writes to (see Section 5). Canonical write-path for all model state.
-    *   **Data Lifecycle:** Manages the promotion of high-resolution `hourly_log` data into aggregated `daily_history` summaries. Hourly log retention is user-configurable (90 / 180 / 365 days, default 90). Daily history grows indefinitely (~200 bytes/day) with no retention limit.
+    *   **Data Lifecycle:** Manages the promotion of high-resolution `hourly_log` data into aggregated `daily_history` summaries. Hourly log retention is user-configurable (90 / 180 / 365 days, or Archive; default 90). With Archive, old hours are moved to compressed files by `hourly_archive.py` (see Section 5). Daily history grows indefinitely (~200 bytes/day) with no retention limit.
 
 ---
 
@@ -583,6 +583,21 @@ If `is_aux_active` and `unit_mode == MODE_DHW` are simultaneously true, aux-coef
 The "Guest Mode" is a critical feature for model integrity.
 *   **Problem:** Guests crank the heat to 25°C, ruining the "Normal" model for the homeowner (21°C).
 *   **Solution:** A unit in Guest Mode is **not learned**: its own model skips the hour, and its energy is subtracted before the whole-house model learns. It tracks usage for billing/stats ("Guest Impact"), but the underlying thermodynamic model remains untouched.
+*   **Deviation:** The published deviations (*Deviation Today*, *Last Hour Deviation*, thermodynamic and weather-adjusted deviation) describe the house without guests. Both sides lose something: the actual side the guest units' metered energy (`guest_impact_kwh`), the expected side the part of it that belongs to them (`guest_expected_kwh`), `Σ w × unit_expected`, at most the hour's `expected_kwh`. Where the deviation is from the midnight plan, the same share is taken of the plan (`guest_forecast_kwh`).
+    *   `w` is how much of the unit the global model contains: the share of earlier non-guest hours, at a similar temperature (±2 °C, all hours when fewer than 24 are that close), in which the unit was in a mode the global model learns from. A basement heater that is Off between visits has `w = 0` and only its use is withdrawn; a heat pump that heats every day has `w = 1`.
+    *   In the running hour, guest use does not spend the rest of the house's plan: the house and the guest units each have their own remainder, `max(0, plan − share − house use) + max(0, share − guest use)`.
+    *   Totals (`energy_today`, the forecasts, `daily_history`) and the hourly log's `deviation` / `deviation_pct` keep including guests.
+
+### Wrong Meter Readings
+A meter that goes silent is recorded by the integration itself. One that reports *wrong* values is not visible in the data, so the user marks the period (`mark_invalid_period`, `invalid_periods.py`).
+
+*   **One list is the truth:** `invalid_periods` in the main storage, whole hours, open-ended when `end` is `None`. From it an `invalid` field, `{entity: share of the house}`, is worked out and set on the hours and days it covers. It is worked out again at start, at midnight, after a restore or import, when a mark or a sensor changes, and when archived hours are read. It is never written to the archive.
+*   **The unit** reads as not reported in a marked hour, for everything that learns or calibrates it, live and in replay.
+*   **The house** leaves the hour out when the marked units hold at least 10 % of it. The per-hour rule for silent sensors is not enough: it compares expected consumption, which a faulty meter has taught the model wrong, and which older hours do not have. On a real log it let 136 of 1415 wrong hours through. The share is instead decided for the unit, from metered energy: the larger of its share in the period (a meter can read too high) and its share on unmarked days at the same outdoor temperatures (it can read too low).
+*   **Daily learning (Track B / C)** skips a day with one such hour. A day with a few *silent* hours is learned at its metered total, because a returning meter delivers what it counted meanwhile; a wrong one never does.
+*   **Measured** on a real log with a 28 % unit reading far too low for 59 days: after an ordinary retrain, the model against the meter went from −6.8 to −1.4 % in the weeks after the fault and from −6.7 to −1.7 % in February and March; `calibrate_inertia` over 90 days went from 10 to 4 hours.
+
+**What this gives up:** the house model learns nothing from the period. Totals, history, forecast accuracy and the deviation sensors still show what was metered, so the deviation is wrong while a mark is open. A mark without an end stops the unit's learning with no other sign of it, so a repair notice comes 14 days after it was made.
 
 ### Seamless Rolling Efficiency
 To avoid the "Midnight Jump" (where efficiency `kWh/TDD` goes to infinity because TDD is 0), the system uses a dynamic window.
@@ -605,8 +620,25 @@ Every file path a service is given (`backup_data`, `restore_data`, `export_to_cs
 
 ### Retention Policy
 
-*   **`hourly_log`:** Configurable via `hourly_log_retention_days` in the config flow (90 / 180 / 365 days, default 90). Trimmed at every hour boundary with `del self._hourly_log[:-max_entries]`. 90 days ≈ 2 MB JSON; 365 days ≈ 9 MB. Conservative default protects resource-constrained hardware (Raspberry Pi with SD card).
+*   **`hourly_log`:** Configurable via `hourly_log_retention_days` in the config flow (90 / 180 / 365 days, or Archive; default 90). `coordinator.async_trim_hourly_log` runs at every hour boundary: it deletes what is beyond the number of days, or moves old months to the archive. The whole storage file is rewritten every hour, so its size is what matters for an SD card. Measured with 12 sensors: 39 MB with 365 days, 73 MB with 730, at most 17 MB with Archive. It grows with the number of sensors.
 *   **`daily_history`:** No retention limit. One entry per day (~200 bytes). 10 years ≈ 730 KB. The cost is negligible on any hardware, and unlimited retention gives `compare_periods` full historical range.
+
+### Hourly Archive
+
+With the Archive choice, hours leave the live log for files in `.storage/heating_analytics_archive_<entry id>/` instead of being deleted (`hourly_archive.py`). The entries repeat the same keys and entity ids, so gzip brings a year down to 1–2 MB.
+
+*   **Whole months, written once.** Months are in UTC, so an hour belongs to the same file whatever time zone it is written in. A month is moved when its last hour is more than 90 days old (`ARCHIVE_LIVE_DAYS`), so the live log holds 90–121 days. The file `2026-01.1.jsonl.gz` is never rewritten. Hours that differ from it or were missing in it (a restored backup, a CSV import) become `2026-01.2.jsonl.gz`.
+*   **An hour leaves the live log only after the archive has been read back and holds it.** Whatever fails, the hours stay in the log until a later attempt succeeds, and a repair notice comes if it keeps failing.
+*   **Duplicates are allowed, and counted once.** An hour can be in both places after a crash or a restored backup. The live log wins, then the file with the highest number, except that an hour from a CSV file, which has no units, never hides one the integration logged itself (`hourly_archive.replaces`). The join is on the UTC instant.
+*   **Changes to archived hours are files of their own, applied when reading.** Each sensor replacement, and each restore that undoes an import, is one `edit.N.json`. A month's file records how many edits existed when it was written, so an edit applies only to older files, and an entity id that is used again later is not renamed. The number of a missing edit is never given to a new one. The edits lie beside the months because restoring an older backup must not undo them.
+*   **A restored backup** puts the hours it has back as they were, as new files where they differ. Archived hours that came from a CSV file and are not in the backup are undone by a `forget_imported` edit, since a wrong import is a common reason to restore; logged hours it lacks are kept. Importing a corrected CSV file replaces archived hours that came from a file.
+*   **No file ever changes,** so any copy of a damaged file, from any backup, is a right one.
+*   **One way to read.** `coordinator.async_on_full_log(func, days_back)` loads the files in an executor and calls the synchronous `func` with the combined log in place. It covers 365 days, as the longest retention without an archive does, or more when asked.
+*   **The choice is a flag of its own,** `hourly_log_archive`, beside a number of days that is always 180. An older version after a downgrade calls `int()` on the number, so it cannot be a text. It also deletes what is beyond it, and the live log can hold 121 days, so 90 would lose hours that are not archived yet. The flag is absent until Archive has been chosen once; without it no archive file is looked for.
+*   **Giving up the archive** fills the live log from the files up to the chosen number of days. Hours the live log holds beyond that number are archived once first, and wait in the log if that fails. The files are kept, but not read or added to after that.
+*   **Files that cannot be used** (damaged, or in the format of a newer version) are left as they are, skipped and named in a repair notice.
+
+**What this gives up:** a change to the shape of an hourly entry now also needs a conversion of archived entries when they are read, since the files are never rewritten. And code that looks back further than 90 days must go through `async_on_full_log`; a direct read of `_hourly_log` silently sees only the live part. Sensors and the guest-unit weight use the live log, as on a 90-day installation.
 
 ### Hourly Vectors (High-Fidelity History)
 Previously, the system stored daily averages (Avg Temp, Total kWh). This caused 'aliasing' errors where a cold morning + warm afternoon averaged to a mild day, losing the thermodynamic context of the heating spikes.
@@ -633,7 +665,7 @@ Current chain:
 | 8 | 9 | `_migrate_v8_to_v9` | A LOW and a HIGH boundary per facade (a v8 value becomes the HIGH one) |
 | 9 | 10 | `_migrate_v9_to_v10` | Every `daily_history` day records the balance point its TDD was summed at, stamped from the day's own evidence |
 
-Purely additive keys whose absent value is the empty default ship without a bump (for example `units_reporting` on hourly entries, the per-unit daily heating / cooling split, the `heat_source` state).
+Purely additive keys whose absent value is the empty default ship without a bump (for example `units_reporting` on hourly entries, the per-unit daily heating / cooling split, the `heat_source` state, the `invalid_periods` list).
 
 Invariant: a migration function emits canonical v-target shape directly — `async_load_data` does not compensate for legacy shapes post-migration. The load path's `isinstance(val, dict)` filters will silently drop malformed migration output, so emitting `round(savings, 3)` where a `{"normal": …}` dict is expected results in data loss (this was #874's blocker).
 
@@ -715,7 +747,23 @@ The model treats identical outdoor temperatures as thermodynamically equivalent,
 
 **Observed symptom:** The bias is signed by the direction of thermal travel and recurs at every transition. Warming toward a milder regime (spring, or recovery after any multi-day cold snap) the model *underestimates* demand; cooling from a milder baseline (autumn, or the onset of a cold snap) it *overestimates* demand at the same outdoor temperatures. Each transition then produces a fresh drift as the affected buckets re-converge to the new regime. The asymmetry is most pronounced near +1 °C to +3 °C.
 
-**Why it is not fixed:** A correct remedy would require either a multi-day thermal state variable (e.g., an exponentially smoothed 48–72 h temperature integrator) or asymmetric inertia coefficients conditioned on the direction of thermal travel. Both introduce meaningful implementation complexity, require sufficient historical data to calibrate, and — most importantly — carry a real risk of making predictions worse in the statistically dominant case (steady-state within a regime) in order to improve them during transitions. The transitions are **not rare**: they recur at every season boundary and every significant multi-day swing, in both directions. But the resulting bias is **self-limiting** — the affected buckets re-converge to the new regime over the following weeks via ordinary EMA learning, so the standing error at any moment is bounded rather than permanent. The net materiality (per-transition magnitude × frequency, discounted by self-correction) is currently unquantified. The pragmatic decision is to accept and document this limitation rather than risk destabilising everyday accuracy; the threshold to revisit it is **a measurement showing the transition bias is material** — e.g. bucketing the `actual − predicted` residual by the sign of the trailing 48–72 h temperature trend and finding a systematic signed bias near +1 to +3 °C — not a new mechanism, since the mechanism is already understood. Declaration-first per-entity load typing (explored and rejected in issue #1024) does **not** address this: the bucket is memoryless with respect to the slow thermal state regardless of how each load is labelled.
+**Why it is not fixed yet:** A correct remedy would require either a multi-day thermal state variable (e.g., an exponentially smoothed 48–72 h temperature integrator) or asymmetric inertia coefficients conditioned on the direction of thermal travel. Both introduce meaningful implementation complexity, require sufficient historical data to calibrate, and — most importantly — carry a real risk of making predictions worse in the statistically dominant case (steady-state within a regime) in order to improve them during transitions. The transitions are **not rare**: they recur at every season boundary and every significant multi-day swing, in both directions. But the resulting bias is **self-limiting** — the affected buckets re-converge to the new regime over the following weeks via ordinary EMA learning, so the standing error at any moment is bounded rather than permanent. The pragmatic decision was to accept and document this limitation rather than risk destabilising everyday accuracy, until a measurement showed that the bias is material.
+
+**What has been measured (one installation, December 2026).** On 134 clean days from January–May and December, in dark hours:
+
+| Outdoor temperature | Used − expected, 3 h memory alone | With a 48 h memory added |
+|---|---|---|
+| More than 2 °C milder than the last days | +1.3 ± 0.3 kWh/day | −0.2 ± 0.1 |
+| More than 2 °C colder than the last days | −1.4 ± 0.3 kWh/day | −0.1 ± 0.2 |
+
+-   **The days-long part is real there, and has the signs described above.** About 30 % of the response to the outdoor temperature followed the last 2–4 days, in the spring and in the autumn separately (26 ± 4 % and 28 ± 7 % without a heat pump whose meter was wrong in October and November). A frost-protection heater outside the living area showed it too, in the hours cold enough for it to run (0.47 ± 0.16 below 1 °C). Nobody adjusts it, so habit is not the whole explanation, but it says most about the room it stands in.
+-   **It needs no asymmetry.** One slow memory that treats warming and cooling alike removes the bias in both directions.
+-   **It was not concentrated at +1 to +3 °C.** It was largest below 0 °C on the way up and above 4 °C on the way down.
+-   **The part that lasts weeks is still open.** At equal temperatures the house used less in October than in March and April, but most of that was a heat pump whose meter read far too low in October. Without that unit the house used about a quarter less at 2–4 °C, on four days only, and about the same at 6–8 °C. Ground, foundation, sun and setpoints could all explain what is left, and one year cannot separate them. `second_memory` leaves such slow differences out on purpose.
+
+`calibrate_inertia` now reports `second_memory` for any installation (`inertia_memory.py`). A change to the model waits for the 2026/27 winter and for other houses: every learned bucket is keyed on the inertia temperature, so a new kernel moves hours between buckets everywhere and needs a retrain.
+
+Declaration-first per-entity load typing (explored and rejected in issue #1024) does **not** address this: the bucket is memoryless with respect to the slow thermal state regardless of how each load is labelled.
 
 ### Cooling at cold temperatures
 

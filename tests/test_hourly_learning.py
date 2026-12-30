@@ -119,7 +119,6 @@ async def test_hourly_bucket_auxiliary(hass: HomeAssistant):
         current_time = datetime(2023, 10, 27, 13, 0, 0)
 
         # Verify that we are using the entry-provided learning rate (0.1)
-        # The constants DEFAULT_AUX_LEARNING_RATE should no longer be used.
         await coordinator._process_hourly_data(current_time)
 
         # Should have updated aux coefficient

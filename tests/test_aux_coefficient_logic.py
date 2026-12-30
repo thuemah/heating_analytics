@@ -146,9 +146,7 @@ async def test_aux_coefficient_learning_additive(hass):
         # Also populate per-unit delta, as learning uses this sum
         coordinator._hourly_delta_per_unit = {"sensor.dummy": 6.0}
 
-        # Mock DEFAULT_AUX_LEARNING_RATE
-        with patch("custom_components.heating_analytics.const.DEFAULT_AUX_LEARNING_RATE", 0.1):
-            await coordinator._process_hourly_data(datetime.now())
+        await coordinator._process_hourly_data(datetime.now())
 
         # Verify
         assert coordinator._aux_coefficients["0"]["normal"] == pytest.approx(2.2)
